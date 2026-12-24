@@ -1107,7 +1107,12 @@ public class PasscodeView extends FrameLayout implements NotificationCenter.Noti
                 onPasscodeError();
                 return;
             }
-            if (!SharedConfig.checkPasscode(password)) {
+            // SecGram: the emergency PIN opens the app without the work data.
+            final boolean real = SharedConfig.checkPasscode(password);
+            if (real && isAppLock()) {
+                org.telegram.secgram.PanicPin.onRealUnlock();
+            }
+            if (!real && !(isAppLock() && org.telegram.secgram.PanicPin.unlock(password))) {
                 SharedConfig.increaseBadPasscodeTries();
                 if (SharedConfig.passcodeRetryInMs > 0) {
                     checkRetryTextView();

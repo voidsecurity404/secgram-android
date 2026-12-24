@@ -227,7 +227,7 @@ public final class UrlAnalyzer {
         return result.toString();
     }
 
-    private static int editDistance(String a, String b) {
+    static int editDistance(String a, String b) {
         int[] prev = new int[b.length() + 1];
         int[] curr = new int[b.length() + 1];
         for (int j = 0; j <= b.length(); ++j) {
@@ -246,7 +246,7 @@ public final class UrlAnalyzer {
         return prev[b.length()];
     }
 
-    private static String normalizeLookalike(String label) {
+    static String normalizeLookalike(String label) {
         final StringBuilder b = new StringBuilder();
         for (int i = 0; i < label.length(); ++i) {
             final char c = label.charAt(i);
@@ -258,6 +258,32 @@ public final class UrlAnalyzer {
             .replace('0', 'o').replace('1', 'l').replace('3', 'e')
             .replace('4', 'a').replace('5', 's').replace('7', 't')
             .replace('8', 'b').replace('i', 'l');
+    }
+
+    static String hostOf(String url) {
+        return split(url).host;
+    }
+
+    // The brand a title or a name mentions although the host is not its own.
+    static String imitatedBrand(String text, String host) {
+        final List<String> words = new ArrayList<>();
+        for (String word : text.toLowerCase(Locale.ROOT).split("[^\\p{L}\\p{N}]+")) {
+            words.add(word);
+            words.add(normalizeLookalike(word));
+        }
+        brands:
+        for (String[] brand : BRANDS) {
+            if (!words.contains(brand[0]) && !words.contains(normalizeLookalike(brand[0]))) {
+                continue;
+            }
+            for (String legit : brand[1].split(" ")) {
+                if (host.equals(legit) || host.endsWith("." + legit)) {
+                    continue brands;
+                }
+            }
+            return brand[0];
+        }
+        return null;
     }
 
     private static String rawHost(String url) {
@@ -299,6 +325,11 @@ public final class UrlAnalyzer {
             }
         }
         return result;
+    }
+
+    static boolean isPrivateIp(String host) {
+        final int[] ip = parseIpv4(host);
+        return ip != null && privateRange(ip) != null;
     }
 
     private static String privateRange(int[] ip) {

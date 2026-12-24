@@ -36,6 +36,9 @@ public final class SecGramConfig {
     public static final String BLOCK_EXECUTABLES = "block_executables";
     public static final String NO_RISKY_AUTODOWNLOAD = "no_risky_autodownload";
 
+    public static final String SECRET_GUARD = "secret_guard";
+    public static final String SESSION_GUARD = "session_guard";
+
     private SecGramConfig() {
     }
 
@@ -60,6 +63,8 @@ public final class SecGramConfig {
             case CLIPBOARD_GUARD:
             case CONFIRM_REVOKE:
             case NO_RISKY_AUTODOWNLOAD:
+            case SECRET_GUARD:
+            case SESSION_GUARD:
                 return true;
             default:
                 return false;

@@ -134,8 +134,9 @@ public final class LinkGuard {
     private static void showMore(Context context, UrlAnalyzer.UrlReport report, String url) {
         final CharSequence[] items = {
             "Копировать обезвреженной",
-            "Проверить домен (RDAP) и сертификат — запрос с вашего IP",
-            "Раскрыть перенаправления — запрос с вашего IP",
+            "Домен и сертификат (с вашего IP)",
+            "Перенаправления (с вашего IP)",
+            "Безопасный просмотр (с вашего IP)",
         };
         new AlertDialog.Builder(context)
             .setTitle("Ссылка")
@@ -146,6 +147,8 @@ public final class LinkGuard {
                     NetChecks.checkServer(report.asciiHost, result -> showText(context, "Домен и сертификат", result));
                 } else if (which == 2) {
                     NetChecks.expandRedirects(url, result -> showText(context, "Перенаправления", result));
+                } else if (which == 3) {
+                    SafePage.show(AndroidUtilities.findActivity(context), url);
                 }
             })
             .show();

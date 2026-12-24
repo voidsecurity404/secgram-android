@@ -12,7 +12,6 @@ import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.UserObject;
 import org.telegram.tgnet.TLRPC;
-import org.telegram.ui.ActionBar.AlertDialog;
 
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -113,13 +112,13 @@ public final class MessageAnalysis {
         }
         final TLRPC.Message message = object.messageOwner;
         final long fromId = object.getFromChatId();
-        final boolean document = object.getDocument() != null;
+        final String name = object.getDocument() != null ? object.getDocumentName() : object.isPhoto() ? "photo.jpg" : null;
         // Files and saved names are read in the background.
         SecGramUtils.work().postRunnable(() -> {
             final java.io.File local = org.telegram.messenger.FileLoader.getInstance(account).getPathToMessage(message);
             final String history = fromId == 0 ? "" : SecGramTools.nameHistory(account, fromId);
             final String note = fromId == 0 ? "" : SecGramTools.note(account, fromId);
-            final String content = document ? contentText(local) : "";
+            final FileInspector.Result content = name == null ? new FileInspector.Result() : FileInspector.inspect(local, name, false);
             AndroidUtilities.runOnUIThread(() -> {
                 if (AndroidUtilities.isSafeToShow(activity)) {
                     show(activity, account, object, local, history, note, content);
@@ -128,29 +127,7 @@ public final class MessageAnalysis {
         });
     }
 
-    private static String contentText(java.io.File local) {
-        final StringBuilder text = new StringBuilder();
-        if (local == null || !local.exists() || local.length() > 64L * 1024 * 1024 || !FileGuard.isContainer(FileGuard.readHead(local))) {
-            return "";
-        }
-        try {
-            final ContainerAnalyzer.Result container = ContainerAnalyzer.analyze(SecGramUtils.readFully(local));
-            if (!container.findings.isEmpty() || !container.summary.isEmpty()) {
-                text.append("\nСодержимое файла: ").append(container.verdict()).append('\n');
-                for (Finding f : container.findings) {
-                    text.append(f.severity.mark).append(' ').append(f.text).append('\n');
-                }
-                if (!container.summary.isEmpty()) {
-                    text.append(container.summary.length() > 1200 ? container.summary.substring(0, 1200) + "…" : container.summary).append('\n');
-                }
-            }
-        } catch (Throwable e) {
-            text.append("\nСодержимое файла: не удалось проверить.\n");
-        }
-        return text.toString();
-    }
-
-    private static void show(Activity activity, int account, MessageObject object, java.io.File local, String history, String note, String content) {
+    private static void show(Activity activity, int account, MessageObject object, java.io.File local, String history, String note, FileInspector.Result content) {
         final MessagesController controller = MessagesController.getInstance(account);
         final TLRPC.Message message = object.messageOwner;
         final long dialogId = object.getDialogId();
@@ -269,7 +246,7 @@ public final class MessageAnalysis {
             }
         }
 
-        final List<IocExtractor.Ioc> iocs = IocExtractor.extract(body);
+        final List<IocExtractor.Ioc> iocs = IocExtractor.extract(body + "\n" + content.iocText);
         final StringBuilder iocText = new StringBuilder();
         for (IocExtractor.Ioc ioc : iocs) {
             iocText.append(ioc.type).append(": ").append(IocExtractor.defang(ioc)).append('\n');
@@ -297,19 +274,21 @@ public final class MessageAnalysis {
             text.append("\nДекодирование:\n").append(decoded);
         }
 
-        text.append(content);
+        if (!content.text.isEmpty()) {
+            text.append("\nФайл: ").append(content.report.verdict()).append('\n').append(content.text).append('\n');
+        }
 
         final String all = text.toString();
-        new AlertDialog.Builder(activity)
+        new WorkDialog(activity)
             .setTitle("SecGram: анализ")
             .setMessage(all)
             .setPositiveButton("Закрыть", null)
             .setNegativeButton("Копировать", (d, w) -> AndroidUtilities.addToClipboard(all))
-            .setNeutralButton("Ещё…", (d, w) -> showActions(activity, account, object, iocs, iocText.toString(), local))
+            .setNeutralButton("Ещё…", (d, w) -> showActions(activity, account, object, iocs, local, all))
             .show();
     }
 
-    private static void showActions(Activity activity, int account, MessageObject object, List<IocExtractor.Ioc> iocs, String iocsText, java.io.File local) {
+    private static void showActions(Activity activity, int account, MessageObject object, List<IocExtractor.Ioc> iocs, java.io.File local, String all) {
         final long dialogId = object.getDialogId();
         final long fromId = object.getFromChatId();
         final boolean ghost = SecGramTools.ghostChat(dialogId);
@@ -317,13 +296,27 @@ public final class MessageAnalysis {
         final boolean hasFile = local != null && local.exists();
         final java.util.ArrayList<CharSequence> items = new java.util.ArrayList<>();
         final java.util.ArrayList<Runnable> actions = new java.util.ArrayList<>();
+        final boolean hidden = PanicPin.hidden();
+        if (!hidden) {
+            items.add("📁 Добавить в дело");
+            actions.add(() -> CasesUi.addMessage(activity, account, object));
+            if (fromId != 0) {
+                items.add("📁 Добавить отправителя в дело");
+                actions.add(() -> CasesUi.addPerson(activity, account, fromId, all));
+            }
+        }
         if (!iocs.isEmpty()) {
-            items.add("Копировать IOC (обезвреженные)");
-            actions.add(() -> AndroidUtilities.addToClipboard(iocsText));
-            items.add("Проверить IOC: VirusTotal, AbuseIPDB, Shodan…");
-            actions.add(() -> SecGramTools.showLookups(activity, iocs));
-            items.add("Экспорт IOC: JSON / CSV / STIX / MISP / TheHive");
-            actions.add(() -> SecGramTools.exportIocs(activity, iocs));
+            items.add("🔎 Индикаторы (" + iocs.size() + "): проверить, найти, отправить…");
+            actions.add(() -> IocActions.show(activity, account, iocs));
+        }
+        if (hasFile && (object.getDocument() != null || object.isPhoto())) {
+            final String name = object.getDocument() != null ? object.getDocumentName() : "photo.jpg";
+            items.add("🔬 Глубокий анализ файла");
+            actions.add(() -> FileInspector.show(activity, account, local, name));
+            if (YaraRules.isRuleFile(name) && !hidden) {
+                items.add("🧬 Добавить эти правила YARA");
+                actions.add(() -> YaraRules.importFile(activity, local));
+            }
         }
         if (hasFile) {
             items.add("Хеши файла и VirusTotal");
@@ -334,7 +327,7 @@ public final class MessageAnalysis {
                         return;
                     }
                     final String value = "SHA-256: " + hashes[0] + "\nSHA-1: " + hashes[1] + "\nMD5: " + hashes[2];
-                    new AlertDialog.Builder(activity)
+                    new WorkDialog(activity)
                         .setTitle("Хеши файла")
                         .setMessage(value + "\n\nVirusTotal ищет по хешу — сам файл никуда не отправляется.")
                         .setPositiveButton("VirusTotal", (d, w) -> org.telegram.messenger.browser.Browser.openUrl(activity, "https://www.virustotal.com/gui/file/" + hashes[0]))
@@ -345,7 +338,9 @@ public final class MessageAnalysis {
         }
         items.add("Экспорт доказательств (ZIP с SHA-256)");
         actions.add(() -> SecGramTools.exportEvidence(activity, account, object));
-        if (fromId != 0) {
+        items.add("Экспорт всего чата (ZIP с SHA-256)");
+        actions.add(() -> ChatExport.show(activity, account, dialogId));
+        if (fromId != 0 && !hidden) {
             items.add("Заметка об отправителе");
             actions.add(() -> SecGramTools.showNoteEditor(activity, account, fromId, String.valueOf(fromId)));
         }
@@ -363,7 +358,7 @@ public final class MessageAnalysis {
         actions.add(() -> SecGramTools.showRegexSearch(activity, account, dialogId));
         items.add("Шаблоны ответов");
         actions.add(() -> SecGramTools.showTemplates(activity));
-        new AlertDialog.Builder(activity)
+        new WorkDialog(activity)
             .setTitle("SecGram")
             .setItems(items.toArray(new CharSequence[0]), (d, which) -> actions.get(which).run())
             .setNegativeButton("Отмена", null)

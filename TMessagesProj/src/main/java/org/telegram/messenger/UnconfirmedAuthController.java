@@ -142,6 +142,7 @@ public class UnconfirmedAuthController {
     }
 
     public void processUpdate(TL_update.TL_updateNewAuthorization update) {
+        org.telegram.secgram.SessionGuard.onNewSession(currentAccount);
         for (int i = 0; i < auths.size(); ++i) {
             UnconfirmedAuth auth = auths.get(i);
             if (auth != null && !auth.bot && auth.hash == update.hash) {

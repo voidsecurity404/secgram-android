@@ -23,6 +23,8 @@ public final class SecGramSettings {
     private static final String[][] ROWS = {
         { "#", "Защита аккаунта" },
         { SecGramConfig.LOGIN_CODE_GUARD, "Защита кода входа", "Предупреждать при попытке отправить код входа от Telegram — главный способ угона аккаунтов." },
+        { SecGramConfig.SESSION_GUARD, "Сигнал о новом входе", "Уведомление и кнопка завершения сеанса, когда кто-то вошёл в ваш аккаунт." },
+        { SecGramConfig.SECRET_GUARD, "Не отправлять секреты случайно", "Вопрос перед отправкой паролей, API-ключей, закрытых ключей и номеров карт." },
         { SecGramConfig.CLIPBOARD_GUARD, "Очищать буфер от кода входа", "Скопированный код входа удаляется из буфера обмена через 30 секунд." },
         { SecGramConfig.CONFIRM_REVOKE, "Подтверждать удаление у всех", "Дополнительный вопрос перед удалением сообщений у собеседника." },
         { "#", "Защита" },
@@ -31,7 +33,7 @@ public final class SecGramSettings {
         { SecGramConfig.BLOCK_EXECUTABLES, "Запретить открытие программ", "APK, EXE, скрипты и другие программы из чатов нельзя открыть." },
         { SecGramConfig.NO_RISKY_AUTODOWNLOAD, "Не скачивать опасное автоматически", "Автозагрузка пропускает программы, скрипты, макросы и замаскированные файлы." },
         { SecGramConfig.FILE_GUARD, "Проверка файлов", "Перед открытием: RTLO, двойные расширения, замаскированные APK и программы, анализ разрешений APK (банковские трояны)." },
-        { SecGramConfig.WATCHLIST, "Список наблюдения", "Уведомлять, когда во входящих появляется слово, домен, IP или кошелёк из списка (редактируется ниже)." },
+        { SecGramConfig.WATCHLIST, "Список наблюдения", "Уведомлять, когда во входящих появляется слово, домен, IP или кошелёк из списка «Мониторинг»." },
         { SecGramConfig.SCAM_DETECTOR, "Детектор мошенничества", "Предупреждать о сообщениях с признаками мошенничества (призы, «бесплатный Premium», блокировка карты, просьба кода)." },
         { "#", "Удалённые и изменённые" },
         { SecGramConfig.KEEP_DELETED, "Оставлять удалённые в чате", "Удалённые собеседником сообщения остаются с пометкой «Удалено» и временем. Видно только вам." },
@@ -64,36 +66,10 @@ public final class SecGramSettings {
         about.setText("По одному домену в строке: «+домен» — доверенный, «-домен» — запрещённый. Поддомены учитываются.");
         box.addView(about);
         box.addView(field);
-        new AlertDialog.Builder(context)
+        new WorkDialog(context)
             .setTitle("Свои списки доменов")
             .setView(box)
             .setPositiveButton("Сохранить", (d, w) -> ThreatData.setDomainListsText(field.getText().toString()))
-            .setNegativeButton("Отмена", null)
-            .show();
-    }
-
-    private static void showWatchlist(Context context) {
-        final android.widget.EditText field = SecGramUtils.themed(new android.widget.EditText(context));
-        field.setText(SecGramWatcher.watchlistText());
-        field.setHint("mycompany.uz\n10.20.30.40\nre:пароль|parol");
-        field.setMinLines(5);
-        field.setGravity(android.view.Gravity.TOP);
-        final LinearLayout box = new LinearLayout(context);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(AndroidUtilities.dp(24), AndroidUtilities.dp(8), AndroidUtilities.dp(24), 0);
-        box.addView(field);
-        final android.widget.TextView hits = SecGramUtils.themed(new android.widget.TextView(context));
-        final String text = SecGramWatcher.hitsText();
-        hits.setText(text.isEmpty() ? "Совпадений пока нет." : "Последние совпадения:\n" + text);
-        hits.setTextIsSelectable(true);
-        hits.setPadding(0, AndroidUtilities.dp(12), 0, 0);
-        box.addView(hits);
-        final ScrollView scroll = new ScrollView(context);
-        scroll.addView(box);
-        new AlertDialog.Builder(context)
-            .setTitle("Список наблюдения")
-            .setView(scroll)
-            .setPositiveButton("Сохранить", (d, w) -> SecGramWatcher.setWatchlistText(field.getText().toString()))
             .setNegativeButton("Отмена", null)
             .show();
     }
@@ -123,14 +99,23 @@ public final class SecGramSettings {
         }
         final android.app.Activity activity = context instanceof android.app.Activity ? (android.app.Activity) context : null;
         final String[][] buttons = {
+            { "cases", "📁 Дела (расследования)" },
+            { "monitoring", "🔔 Мониторинг чатов и каналов" },
+            { "keys", "🔑 Ключи: VirusTotal, AbuseIPDB, MISP, TheHive" },
+            { "yara", "🧬 Правила YARA" },
+            { "panic", "🚨 Экстренный PIN" },
             { "audit", "Аудит безопасности аккаунта" },
             { "templates", "Шаблоны ответов" },
             { "team_export", "Экспорт настроек для команды" },
             { "team_import", "Импорт настроек команды (из буфера)" },
             { "ioc_feed", "Поделиться собранными IOC (CSV)" },
         };
+        final AlertDialog[] dialog = { null };
         int insertAt = 0;
         for (String[] button : buttons) {
+            if (PanicPin.hidden() && java.util.Arrays.asList("cases", "monitoring", "keys", "yara", "panic").contains(button[0])) {
+                continue;
+            }
             final org.telegram.ui.Cells.TextSettingsCell cell = new org.telegram.ui.Cells.TextSettingsCell(context);
             cell.setText(button[1], true);
             cell.setOnClickListener(v -> {
@@ -138,6 +123,11 @@ public final class SecGramSettings {
                     return;
                 }
                 switch (button[0]) {
+                    case "cases": dialog[0].dismiss(); CasesUi.showList(); break;
+                    case "monitoring": dialog[0].dismiss(); Monitoring.show(); break;
+                    case "keys": dialog[0].dismiss(); ThreatIntel.showKeys(); break;
+                    case "yara": dialog[0].dismiss(); YaraRules.show(); break;
+                    case "panic": PanicPin.show(activity); break;
                     case "audit": SecGramTools.showSecurityAudit(activity, org.telegram.messenger.UserConfig.selectedAccount); break;
                     case "templates": SecGramTools.showTemplates(activity); break;
                     case "team_export": SecGramTools.exportTeam(activity); break;
@@ -173,18 +163,13 @@ public final class SecGramSettings {
         domains.setOnClickListener(v -> showDomains(context));
         layout.addView(domains);
 
-        final org.telegram.ui.Cells.TextSettingsCell watch = new org.telegram.ui.Cells.TextSettingsCell(context);
-        watch.setText("Редактировать список наблюдения", true);
-        watch.setOnClickListener(v -> showWatchlist(context));
-        layout.addView(watch);
-
         final TextInfoPrivacyCell info = new TextInfoPrivacyCell(context);
         info.setText("SecGram для Android — неофициальный клиент Telegram. Остальные функции настольной версии переносятся постепенно.");
         layout.addView(info);
 
         final ScrollView scroll = new ScrollView(context);
         scroll.addView(layout);
-        new AlertDialog.Builder(context)
+        dialog[0] = new WorkDialog(context)
             .setTitle("Безопасность SecGram")
             .setView(scroll)
             .setPositiveButton("Готово", null)

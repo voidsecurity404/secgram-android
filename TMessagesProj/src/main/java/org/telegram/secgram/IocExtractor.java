@@ -93,7 +93,8 @@ public final class IocExtractor {
                 if (type.equals("url")) {
                     final String host = value.replaceFirst("(?i)^[a-z]+://", "").replaceFirst("[/?#:].*$", "").toLowerCase(Locale.ROOT);
                     if (host.contains(".")) {
-                        result.put("domain:" + host, new Ioc("domain", host));
+                        final String kind = host.matches("[\\d.]+") ? "ipv4" : "domain";
+                        result.put(kind + ":" + host, new Ioc(kind, host));
                     }
                 }
             }

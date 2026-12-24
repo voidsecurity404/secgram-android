@@ -4,5 +4,6 @@
     <files-path name="logs" path="/logs/"/>
     <files-path name="cache" path="/cache/"/>
     <cache-path name="secgram_update" path="secgram_update/"/>
+    <cache-path name="secgram_share" path="secgram_share/"/>
     <root-path name="external_files" path="/storage/" />
 </paths>

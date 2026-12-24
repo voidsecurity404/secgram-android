@@ -274,7 +274,9 @@ public final class FileGuard {
         }
         final String name = fileName != null ? fileName : file.getName();
         final Finding.Report report = analyzeName(name);
-        if (!isContainer(readHead(file))) {
+        final byte[] start = readHead(file);
+        // With YARA rules every file is worth a look inside.
+        if (!isContainer(start) && (start == null || !YaraRules.active())) {
             return decide(activity, name, report, "", false, open);
         }
         // Large archives take seconds to check: never on the UI thread.
@@ -326,10 +328,22 @@ public final class FileGuard {
         }
         if (apk) {
             report.findings.addAll(analyzeApk(file, summary).findings);
-        } else if (file.length() <= MAX_CONTENT) {
+            try {
+                report.findings.addAll(ApkInspector.findings(ApkInspector.inspect(file, name)).findings);
+            } catch (Exception | OutOfMemoryError ignore) {
+                // Broken archives are reported above.
+            }
+        } else if (isContainer(head) && file.length() <= MAX_CONTENT) {
             final ContainerAnalyzer.Result container = ContainerAnalyzer.analyze(SecGramUtils.readFully(file));
             report.findings.addAll(container.findings);
             summary.append(container.summary.length() > 1500 ? container.summary.substring(0, 1500) + "…" : container.summary);
+        }
+        try {
+            for (Yara.Match match : YaraRules.scan(file)) {
+                report.add(Finding.Severity.HIGH, YaraRules.describe(match));
+            }
+        } catch (Exception | OutOfMemoryError e) {
+            report.add(Finding.Severity.NOTICE, "YARA: " + e.getMessage());
         }
         return apk;
     }

@@ -17,19 +17,14 @@ import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.UserConfig;
 import org.telegram.tgnet.TLRPC;
 
-import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.Date;
 import java.util.List;
-import java.util.Locale;
-import java.util.regex.Pattern;
 
 // Watches incoming messages: scam warnings for strangers and the watchlist.
 public final class SecGramWatcher implements NotificationCenter.NotificationCenterDelegate {
 
-    private static final int MAX_HITS = 100;
     private static boolean started;
-    private static volatile List<Object> terms;
+    private static volatile List<WatchTerms.Term> terms;
 
     private final int account;
 
@@ -47,10 +42,12 @@ public final class SecGramWatcher implements NotificationCenter.NotificationCent
         }
         SecGramTools.startClipboardGuard();
         ThreatData.preload();
+        AndroidUtilities.runOnUIThread(() -> SessionGuard.checkAll(true), 8000);
         SecGramUtils.work().postRunnable(() -> {
             final Context context = ApplicationLoader.applicationContext;
             MetadataStripper.deleteOldCopies(context.getCacheDir());
             SecGramUpdater.deleteInstalled(context);
+            SecGramUtils.deleteShared();
         });
     }
 
@@ -67,60 +64,16 @@ public final class SecGramWatcher implements NotificationCenter.NotificationCent
         terms = null;
     }
 
-    public static String hitsText() {
-        return prefs().getString("watch_hits", "");
+    static void resetTerms() {
+        terms = null;
     }
 
-    private static List<Object> terms() {
-        final List<Object> cached = terms;
-        if (cached != null) {
-            return cached;
+    private static List<WatchTerms.Term> terms() {
+        List<WatchTerms.Term> result = terms;
+        if (result == null) {
+            terms = result = WatchTerms.parse(watchlistText());
         }
-        final List<Object> result = new ArrayList<>();
-        for (String line : watchlistText().split("\n")) {
-            line = line.trim();
-            if (line.isEmpty() || line.startsWith("#")) {
-                continue;
-            }
-            if (line.startsWith("re:")) {
-                try {
-                    result.add(Pattern.compile(line.substring(3).trim(), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
-                } catch (Exception ignore) {
-                }
-            } else {
-                result.add(IocExtractor.refang(line).toLowerCase(Locale.ROOT));
-            }
-        }
-        terms = result;
         return result;
-    }
-
-    private static String match(String text) {
-        final String refanged = IocExtractor.refang(text);
-        final String lowered = refanged.toLowerCase(Locale.ROOT);
-        for (Object term : terms()) {
-            if (term instanceof Pattern) {
-                if (((Pattern) term).matcher(refanged).find()) {
-                    return ((Pattern) term).pattern();
-                }
-            } else if (lowered.contains((String) term)) {
-                return (String) term;
-            }
-        }
-        return null;
-    }
-
-    private void recordHit(String term, String chat, String text) {
-        final String time = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date());
-        final String line = time + "  «" + term + "»  " + chat + ": " + text.replace('\n', ' ');
-        final String[] old = hitsText().split("\n");
-        final StringBuilder b = new StringBuilder(line.length() > 200 ? line.substring(0, 200) : line);
-        for (int i = 0; i < old.length && i < MAX_HITS - 1; ++i) {
-            if (!old[i].isEmpty()) {
-                b.append('\n').append(old[i]);
-            }
-        }
-        prefs().edit().putString("watch_hits", b.toString()).apply();
     }
 
     @Override
@@ -168,10 +121,12 @@ public final class SecGramWatcher implements NotificationCenter.NotificationCent
         }
         SecGramTools.collectIocs(dialogId, chat, messageId, date, text);
         if (SecGramConfig.get(SecGramConfig.WATCHLIST)) {
-            final String term = match(text);
-            if (term != null) {
-                recordHit(term, chat, text);
-                toast("🔔 Наблюдение: «" + term + "»\n" + chat + ": " + (text.length() > 80 ? text.substring(0, 80) : text));
+            final WatchTerms.Hit hit = WatchTerms.match(terms(), text);
+            if (hit != null) {
+                Monitoring.add(hit.term.label, hit.found, hit.term.important, dialogId, chat, messageId, date, text);
+                if (!PanicPin.hidden()) {
+                    Alerts.show("watch" + dialogId, "🔔 " + hit.found, chat + ": " + (text.length() > 300 ? text.substring(0, 300) : text), hit.term.important, account, dialogId);
+                }
             }
         }
     }

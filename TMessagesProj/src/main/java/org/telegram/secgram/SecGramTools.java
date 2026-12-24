@@ -40,7 +40,6 @@ import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.NativeByteBuffer;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_account;
-import org.telegram.ui.ActionBar.AlertDialog;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -112,7 +111,7 @@ public final class SecGramTools {
         }
     }
 
-    private static void share(Activity activity, File file, String mime) {
+    static void share(Activity activity, File file, String mime) {
         try {
             final Uri uri = FileProvider.getUriForFile(activity, activity.getPackageName() + ".provider", file);
             final Intent intent = new Intent(Intent.ACTION_SEND);
@@ -156,6 +155,14 @@ public final class SecGramTools {
 
     public static void setGhostChat(long dialogId, boolean on) {
         toggle("ghost_chats", dialogId, on);
+    }
+
+    static boolean secretsAllowed(long dialogId) {
+        return set("secret_chats").contains(String.valueOf(dialogId));
+    }
+
+    static void allowSecrets(long dialogId) {
+        toggle("secret_chats", dialogId, true);
     }
 
     public static boolean collectChat(long dialogId) {
@@ -204,9 +211,17 @@ public final class SecGramTools {
 
     // ------------------------------------------------------- People notes
 
+    // Encrypted; up to 1.0.4 it was a plain file.
     private static File peopleFile(int account) {
+        return new File(Vault.folder(), "people_" + account);
+    }
+
+    private static File oldPeopleFile(int account) {
         return new File(ApplicationLoader.applicationContext.getFilesDir(), "secgram_people_" + account + ".json");
     }
+
+    // Unreadable files must not be replaced by empty ones.
+    private static final boolean[] peopleBroken = new boolean[UserConfig.MAX_ACCOUNT_COUNT];
 
     private static final JSONObject[] people = new JSONObject[UserConfig.MAX_ACCOUNT_COUNT];
     private static final boolean[] saveScheduled = new boolean[UserConfig.MAX_ACCOUNT_COUNT];
@@ -222,16 +237,29 @@ public final class SecGramTools {
         if (people[account] == null) {
             JSONObject result = new JSONObject();
             final File file = peopleFile(account);
-            if (file.exists()) {
-                try {
-                    result = new JSONObject(new String(SecGramUtils.readFully(file), "UTF-8"));
-                } catch (Exception e) {
-                    FileLog.e(e);
+            final File old = oldPeopleFile(account);
+            try {
+                if (file.exists()) {
+                    result = new JSONObject(new String(Vault.read(file), "UTF-8"));
+                } else if (old.exists()) {
+                    result = new JSONObject(new String(SecGramUtils.readFully(old), "UTF-8"));
                 }
+            } catch (Exception e) {
+                FileLog.e(e);
+                peopleBroken[account] = true;
             }
             people[account] = result;
         }
         return people[account];
+    }
+
+    static synchronized void forgetPeople() {
+        for (int i = 0; i < people.length; ++i) {
+            people[i] = null;
+            peopleBroken[i] = false;
+            seenNames.get(i).clear();
+            oldPeopleFile(i).delete();
+        }
     }
 
     private static synchronized void savePeopleLater(int account) {
@@ -244,9 +272,13 @@ public final class SecGramTools {
             synchronized (SecGramTools.class) {
                 saveScheduled[account] = false;
                 text = people(account).toString();
+                if (peopleBroken[account]) {
+                    return;
+                }
             }
             try {
-                SecGramUtils.writeAtomically(peopleFile(account), text);
+                Vault.write(peopleFile(account), text.getBytes("UTF-8"));
+                oldPeopleFile(account).delete();
             } catch (Exception e) {
                 FileLog.e(e);
             }
@@ -320,7 +352,7 @@ public final class SecGramTools {
     }
 
     public static synchronized String note(int account, long peerId) {
-        final JSONObject entry = people(account).optJSONObject(String.valueOf(peerId));
+        final JSONObject entry = PanicPin.hidden() ? null : people(account).optJSONObject(String.valueOf(peerId));
         return entry == null ? "" : entry.optString("note", "");
     }
 
@@ -349,7 +381,7 @@ public final class SecGramTools {
         final LinearLayout box = new LinearLayout(activity);
         box.setPadding(AndroidUtilities.dp(24), AndroidUtilities.dp(8), AndroidUtilities.dp(24), 0);
         box.addView(field, new LinearLayout.LayoutParams(-1, -2));
-        new AlertDialog.Builder(activity)
+        new WorkDialog(activity)
             .setTitle("Заметка: " + title)
             .setView(box)
             .setPositiveButton("Сохранить", (d, w) -> setNote(account, peerId, field.getText().toString()))
@@ -407,7 +439,7 @@ public final class SecGramTools {
             items[i] = list.get(i).length() > 90 ? list.get(i).substring(0, 90) + "…" : list.get(i);
         }
         items[list.size()] = "✏️ Редактировать шаблоны";
-        new AlertDialog.Builder(activity)
+        new WorkDialog(activity)
             .setTitle("Шаблоны ответов")
             .setItems(items, (d, which) -> {
                 if (which < list.size()) {
@@ -419,7 +451,7 @@ public final class SecGramTools {
                     final ScrollView scroll = new ScrollView(activity);
                     scroll.setPadding(AndroidUtilities.dp(24), 0, AndroidUtilities.dp(24), 0);
                     scroll.addView(field);
-                    new AlertDialog.Builder(activity)
+                    new WorkDialog(activity)
                         .setTitle("Шаблоны (разделитель ---)")
                         .setView(scroll)
                         .setPositiveButton("Сохранить", (d2, w2) -> prefs().edit().putString("templates", field.getText().toString()).apply())
@@ -522,7 +554,7 @@ public final class SecGramTools {
         }
         rows[5] = off.isEmpty() ? "✅ Все основные защиты SecGram включены." : "⚠️ Выключено в SecGram: " + Finding.join(", ", off) + ".";
         render.run();
-        new AlertDialog.Builder(activity)
+        new WorkDialog(activity)
             .setTitle("Аудит безопасности")
             .setView(scroll)
             .setPositiveButton("Закрыть", null)
@@ -675,7 +707,7 @@ public final class SecGramTools {
         for (int i = 0; i < links.size(); ++i) {
             items[i] = links.get(i)[0];
         }
-        new AlertDialog.Builder(activity)
+        new WorkDialog(activity)
             .setTitle("Проверить в сервисах (отправляется только индикатор)")
             .setItems(items, (d, which) -> Browser.openUrl(activity, links.get(which)[1]))
             .setNegativeButton("Закрыть", null)
@@ -770,7 +802,7 @@ public final class SecGramTools {
     public static void exportIocs(Activity activity, List<IocExtractor.Ioc> iocs) {
         final String[] formats = { "json", "csv", "stix", "misp", "thehive" };
         final CharSequence[] titles = { "JSON", "CSV", "STIX 2.1", "MISP", "TheHive" };
-        new AlertDialog.Builder(activity)
+        new WorkDialog(activity)
             .setTitle("Экспорт IOC")
             .setItems(titles, (d, which) -> shareText(activity, "SecGram IOC (" + titles[which] + ")", formatIocs(iocs, formats[which])))
             .setNegativeButton("Отмена", null)
@@ -879,7 +911,7 @@ public final class SecGramTools {
         final LinearLayout box = new LinearLayout(activity);
         box.setPadding(AndroidUtilities.dp(24), AndroidUtilities.dp(8), AndroidUtilities.dp(24), 0);
         box.addView(field, new LinearLayout.LayoutParams(-1, -2));
-        new AlertDialog.Builder(activity)
+        new WorkDialog(activity)
             .setTitle("Поиск regex в этом чате")
             .setView(box)
             .setPositiveButton("Искать", (d, w) -> runRegexSearch(activity, account, dialogId, field.getText().toString()))
@@ -933,7 +965,7 @@ public final class SecGramTools {
                     return;
                 }
                 final CharSequence[] items = results.toArray(new CharSequence[0]);
-                new AlertDialog.Builder(activity)
+                new WorkDialog(activity)
                     .setTitle("Найдено: " + results.size())
                     .setItems(items, (d, which) -> AndroidUtilities.addToClipboard(results.get(which)))
                     .setNegativeButton("Закрыть", null)
@@ -945,7 +977,7 @@ public final class SecGramTools {
     }
 
     // Up to 500 messages older than `before`, newest first.
-    private static List<TLRPC.Message> loadPage(int account, long dialogId, long before) throws InterruptedException {
+    static List<TLRPC.Message> loadPage(int account, long dialogId, long before) throws InterruptedException {
         final List<TLRPC.Message> result = new ArrayList<>();
         final MessagesStorage storage = MessagesStorage.getInstance(account);
         final CountDownLatch latch = new CountDownLatch(1);
@@ -1017,6 +1049,10 @@ public final class SecGramTools {
     private static String copiedCode;
 
     public static void onAppResumed() {
+        AndroidUtilities.runOnUIThread(() -> {
+            SessionGuard.showNext();
+            SessionGuard.checkAll(false);
+        }, 1500);
         if (copiedCode != null) {
             // The clipboard opens a moment later, with the window focus.
             AndroidUtilities.runOnUIThread(() -> clearCopiedCode((ClipboardManager) ApplicationLoader.applicationContext.getSystemService(Context.CLIPBOARD_SERVICE)), 1000);

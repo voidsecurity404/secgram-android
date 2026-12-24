@@ -4429,6 +4429,9 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         if (org.telegram.secgram.LoginCodeGuard.check(currentAccount, sendMessageParams.peer, secgramText, () -> sendMessage(sendMessageParams))) {
             return; // SecGram: the user is sending a login code.
         }
+        if (org.telegram.secgram.SecretGuard.check(currentAccount, sendMessageParams.peer, secgramText, secgramAlbum || sendMessageParams.document == null ? null : FileLoader.getDocumentFileName(sendMessageParams.document), () -> sendMessage(sendMessageParams))) {
+            return; // SecGram: passwords or keys in the message.
+        }
         if (org.telegram.secgram.SecGramConfig.get(org.telegram.secgram.SecGramConfig.NO_LINK_PREVIEWS)) {
             sendMessageParams.searchLinks = false;
         }
