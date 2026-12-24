@@ -7085,6 +7085,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
     @Override
     protected void onResume() {
         super.onResume();
+        org.telegram.secgram.SecGramTools.onAppResumed();
         isResumed = true;
         pipActivityHandler.onResume();
         if (onResumeStaticCallback != null) {

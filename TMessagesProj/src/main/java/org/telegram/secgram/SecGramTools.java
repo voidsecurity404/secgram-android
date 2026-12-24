@@ -54,9 +54,12 @@ import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
@@ -176,11 +179,11 @@ public final class SecGramTools {
         share(activity, file, "text/csv");
     }
 
-    public static void collectIocs(long dialogId, String chat, MessageObject object) {
-        if (!collectChat(dialogId) || object.messageOwner == null || object.messageOwner.message == null) {
+    public static void collectIocs(long dialogId, String chat, int messageId, int date, String text) {
+        if (!collectChat(dialogId) || text == null) {
             return;
         }
-        final List<IocExtractor.Ioc> iocs = IocExtractor.extract(object.messageOwner.message);
+        final List<IocExtractor.Ioc> iocs = IocExtractor.extract(text);
         if (iocs.isEmpty()) {
             return;
         }
@@ -191,8 +194,8 @@ public final class SecGramTools {
                 writer.write("date_utc,chat,message_id,type,value\n");
             }
             for (IocExtractor.Ioc ioc : iocs) {
-                writer.write(isoUtc(object.messageOwner.date * 1000L) + ",\"" + chat.replace("\"", "\"\"") + "\","
-                    + object.getId() + "," + ioc.type + ",\"" + ioc.value.replace("\"", "\"\"") + "\"\n");
+                writer.write(isoUtc(date * 1000L) + ",\"" + chat.replace("\"", "\"\"") + "\","
+                    + messageId + "," + ioc.type + ",\"" + ioc.value.replace("\"", "\"\"") + "\"\n");
             }
         } catch (Exception e) {
             FileLog.e(e);
@@ -208,15 +211,20 @@ public final class SecGramTools {
     private static final JSONObject[] people = new JSONObject[UserConfig.MAX_ACCOUNT_COUNT];
     private static final boolean[] saveScheduled = new boolean[UserConfig.MAX_ACCOUNT_COUNT];
 
+    private static final List<Map<Long, String>> seenNames = new ArrayList<>();
+    static {
+        for (int i = 0; i < UserConfig.MAX_ACCOUNT_COUNT; ++i) {
+            seenNames.add(new ConcurrentHashMap<>());
+        }
+    }
+
     private static synchronized JSONObject people(int account) {
         if (people[account] == null) {
             JSONObject result = new JSONObject();
             final File file = peopleFile(account);
             if (file.exists()) {
-                try (InputStream in = new FileInputStream(file)) {
-                    final byte[] data = new byte[(int) file.length()];
-                    final int read = in.read(data);
-                    result = new JSONObject(new String(data, 0, Math.max(read, 0), "UTF-8"));
+                try {
+                    result = new JSONObject(new String(SecGramUtils.readFully(file), "UTF-8"));
                 } catch (Exception e) {
                     FileLog.e(e);
                 }
@@ -231,14 +239,14 @@ public final class SecGramTools {
             return;
         }
         saveScheduled[account] = true;
-        Utilities.globalQueue.postRunnable(() -> {
+        SecGramUtils.work().postRunnable(() -> {
             final String text;
             synchronized (SecGramTools.class) {
                 saveScheduled[account] = false;
                 text = people(account).toString();
             }
-            try (FileWriter writer = new FileWriter(peopleFile(account))) {
-                writer.write(text);
+            try {
+                SecGramUtils.writeAtomically(peopleFile(account), text);
             } catch (Exception e) {
                 FileLog.e(e);
             }
@@ -246,8 +254,10 @@ public final class SecGramTools {
     }
 
     // Called from MessagesController.putUser for every user update.
-    public static synchronized void trackName(int account, TLRPC.User user) {
-        if (user == null || user.min || !SecGramConfig.get(SecGramConfig.NAME_HISTORY)) {
+    // It runs on the UI thread, so only a comparison is made here.
+    public static void trackName(int account, TLRPC.User user) {
+        // Deleted accounts get a localized placeholder instead of a name.
+        if (user == null || user.min || user.deleted || !SecGramConfig.get(SecGramConfig.NAME_HISTORY)) {
             return;
         }
         final String name = UserObject.getUserName(user);
@@ -255,9 +265,18 @@ public final class SecGramTools {
         if (name == null || name.isEmpty()) {
             return;
         }
+        final long userId = user.id;
+        final String seen = name + '\n' + username;
+        if (seen.equals(seenNames.get(account).put(userId, seen))) {
+            return;
+        }
+        SecGramUtils.work().postRunnable(() -> saveName(account, userId, name, username));
+    }
+
+    private static synchronized void saveName(int account, long userId, String name, String username) {
         try {
             final JSONObject all = people(account);
-            final String key = String.valueOf(user.id);
+            final String key = String.valueOf(userId);
             final JSONObject entry = all.optJSONObject(key) != null ? all.getJSONObject(key) : new JSONObject();
             final String oldName = entry.optString("name", "");
             final String oldUsername = entry.optString("username", "");
@@ -323,7 +342,7 @@ public final class SecGramTools {
     }
 
     public static void showNoteEditor(Activity activity, int account, long peerId, String title) {
-        final EditText field = new EditText(activity);
+        final EditText field = SecGramUtils.themed(new EditText(activity));
         field.setText(note(account, peerId));
         field.setHint("Например: мошенник, коллега из SOC, инцидент #42");
         field.setMinLines(3);
@@ -395,7 +414,7 @@ public final class SecGramTools {
                     AndroidUtilities.addToClipboard(list.get(which));
                     Toast.makeText(activity, "Скопировано — вставьте в чат", Toast.LENGTH_SHORT).show();
                 } else {
-                    final EditText field = new EditText(activity);
+                    final EditText field = SecGramUtils.themed(new EditText(activity));
                     field.setText(Finding.join("\n---\n", list));
                     final ScrollView scroll = new ScrollView(activity);
                     scroll.setPadding(AndroidUtilities.dp(24), 0, AndroidUtilities.dp(24), 0);
@@ -474,7 +493,7 @@ public final class SecGramTools {
     // ------------------------------------------------------------- Audit
 
     public static void showSecurityAudit(Activity activity, int account) {
-        final TextView text = new TextView(activity);
+        final TextView text = SecGramUtils.themed(new TextView(activity));
         text.setPadding(AndroidUtilities.dp(24), AndroidUtilities.dp(8), AndroidUtilities.dp(24), 0);
         text.setTextIsSelectable(true);
         final ScrollView scroll = new ScrollView(activity);
@@ -564,14 +583,17 @@ public final class SecGramTools {
         }
         String value = "особые правила";
         boolean ok = false;
+        boolean contacts = false;
         for (TLRPC.PrivacyRule rule : ((TL_account.privacyRules) response).rules) {
             if (rule instanceof TLRPC.TL_privacyValueAllowAll) {
                 value = "все";
                 ok = false;
             } else if (rule instanceof TLRPC.TL_privacyValueAllowContacts) {
+                contacts = true;
                 value = "контакты";
                 ok = !strict;
-            } else if (rule instanceof TLRPC.TL_privacyValueDisallowAll) {
+            } else if (rule instanceof TLRPC.TL_privacyValueDisallowAll && !contacts) {
+                // After "contacts" it only means "nobody else".
                 value = "никто";
                 ok = true;
             }
@@ -580,6 +602,10 @@ public final class SecGramTools {
     }
 
     // ---------------------------------------------------- Lookup / export
+
+    static String mitreUrl(String id) {
+        return "https://attack.mitre.org/" + (id.startsWith("TA") ? "tactics/" : "techniques/") + id.replace('.', '/') + "/";
+    }
 
     public static List<String[]> lookupLinks(IocExtractor.Ioc ioc) {
         final List<String[]> result = new ArrayList<>();
@@ -610,7 +636,7 @@ public final class SecGramTools {
                 result.add(new String[] { "NVD", "https://nvd.nist.gov/vuln/detail/" + v });
                 break;
             case "mitre":
-                result.add(new String[] { "MITRE ATT&CK", "https://attack.mitre.org/techniques/" + ioc.value.replace('.', '/') + "/" });
+                result.add(new String[] { "MITRE ATT&CK", mitreUrl(ioc.value) });
                 break;
             case "btc":
                 result.add(new String[] { "Blockchair", "https://blockchair.com/bitcoin/address/" + v });
@@ -755,7 +781,7 @@ public final class SecGramTools {
 
     public static void exportEvidence(Activity activity, int account, MessageObject object) {
         final MessagesController controller = MessagesController.getInstance(account);
-        Utilities.globalQueue.postRunnable(() -> {
+        SecGramUtils.work().postRunnable(() -> {
             try {
                 final String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
                 final File folder = new File(activity.getExternalFilesDir(null), "SecGram_evidence_" + stamp);
@@ -848,7 +874,7 @@ public final class SecGramTools {
     // ------------------------------------------------------ Regex search
 
     public static void showRegexSearch(Activity activity, int account, long dialogId) {
-        final EditText field = new EditText(activity);
+        final EditText field = SecGramUtils.themed(new EditText(activity));
         field.setHint("Например: \\b\\d{16}\\b  или  (?i)парол|parol");
         final LinearLayout box = new LinearLayout(activity);
         box.setPadding(AndroidUtilities.dp(24), AndroidUtilities.dp(8), AndroidUtilities.dp(24), 0);
@@ -869,35 +895,37 @@ public final class SecGramTools {
             Toast.makeText(activity, "Некорректное выражение: " + e.getMessage(), Toast.LENGTH_LONG).show();
             return;
         }
-        final MessagesStorage storage = MessagesStorage.getInstance(account);
-        storage.getStorageQueue().postRunnable(() -> {
+        if (expression.isEmpty()) {
+            return;
+        }
+        Toast.makeText(activity, "Поиск…", Toast.LENGTH_SHORT).show();
+        // An own thread: a bad expression may run forever, and Telegram's
+        // database thread must never wait for it.
+        final Thread thread = new Thread(() -> {
             final List<String> results = new ArrayList<>();
-            SQLiteCursor cursor = null;
+            final SimpleDateFormat format = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US);
             try {
-                cursor = storage.getDatabase().queryFinalized("SELECT data FROM messages_v2 WHERE uid = " + dialogId + " ORDER BY mid DESC LIMIT 20000");
-                final SimpleDateFormat format = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US);
-                while (cursor.next() && results.size() < 200) {
-                    final NativeByteBuffer data = cursor.byteBufferValue(0);
-                    if (data == null) {
-                        continue;
+                long before = Long.MAX_VALUE;
+                for (int scanned = 0; scanned < 20000 && results.size() < 200; ) {
+                    final List<TLRPC.Message> page = loadPage(account, dialogId, before);
+                    if (page.isEmpty()) {
+                        break;
                     }
-                    final TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
-                    data.reuse();
-                    if (message == null || message.message == null) {
-                        continue;
-                    }
-                    final Matcher m = pattern.matcher(message.message);
-                    if (m.find()) {
-                        final int from = Math.max(0, m.start() - 30);
-                        results.add(format.format(new Date(message.date * 1000L)) + "  #" + message.id + "\n" + message.message.substring(from, Math.min(message.message.length(), from + 140)).replace('\n', ' '));
+                    scanned += page.size();
+                    before = page.get(page.size() - 1).id;
+                    for (TLRPC.Message message : page) {
+                        if (message.message == null || results.size() >= 200) {
+                            continue;
+                        }
+                        final Matcher m = pattern.matcher(message.message);
+                        if (m.find()) {
+                            final int from = Math.max(0, m.start() - 30);
+                            results.add(format.format(new Date(message.date * 1000L)) + "  #" + message.id + "\n" + message.message.substring(from, Math.min(message.message.length(), from + 140)).replace('\n', ' '));
+                        }
                     }
                 }
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 FileLog.e(e);
-            } finally {
-                if (cursor != null) {
-                    cursor.dispose();
-                }
             }
             AndroidUtilities.runOnUIThread(() -> {
                 if (results.isEmpty()) {
@@ -911,7 +939,43 @@ public final class SecGramTools {
                     .setNegativeButton("Закрыть", null)
                     .show();
             });
+        }, "secgramRegex");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    // Up to 500 messages older than `before`, newest first.
+    private static List<TLRPC.Message> loadPage(int account, long dialogId, long before) throws InterruptedException {
+        final List<TLRPC.Message> result = new ArrayList<>();
+        final MessagesStorage storage = MessagesStorage.getInstance(account);
+        final CountDownLatch latch = new CountDownLatch(1);
+        storage.getStorageQueue().postRunnable(() -> {
+            SQLiteCursor cursor = null;
+            try {
+                cursor = storage.getDatabase().queryFinalized("SELECT data, mid FROM messages_v2 WHERE uid = " + dialogId + " AND mid < " + before + " ORDER BY mid DESC LIMIT 500");
+                while (cursor.next()) {
+                    final NativeByteBuffer data = cursor.byteBufferValue(0);
+                    if (data == null) {
+                        continue;
+                    }
+                    final TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                    data.reuse();
+                    if (message != null) {
+                        message.id = cursor.intValue(1);
+                        result.add(message);
+                    }
+                }
+            } catch (Exception e) {
+                FileLog.e(e);
+            } finally {
+                if (cursor != null) {
+                    cursor.dispose();
+                }
+                latch.countDown();
+            }
         });
+        latch.await();
+        return result;
     }
 
     // ---------------------------------------------------- Clipboard guard
@@ -936,48 +1000,70 @@ public final class SecGramTools {
                 return;
             }
             final String text = clip.getItemAt(0).getText().toString();
-            Utilities.globalQueue.postRunnable(() -> {
+            SecGramUtils.work().postRunnable(() -> {
                 if (!LoginCodeGuard.containsRecentCode(UserConfig.selectedAccount, text)) {
                     return;
                 }
                 AndroidUtilities.runOnUIThread(() -> {
-                    final ClipData now = clipboard.getPrimaryClip();
-                    if (now != null && now.getItemCount() > 0 && now.getItemAt(0).getText() != null && text.equals(now.getItemAt(0).getText().toString())) {
-                        if (Build.VERSION.SDK_INT >= 28) {
-                            clipboard.clearPrimaryClip();
-                        } else {
-                            clipboard.setPrimaryClip(ClipData.newPlainText("", ""));
-                        }
-                    }
+                    copiedCode = text;
+                    clearCopiedCode(clipboard);
                 }, 30000);
             });
         });
     }
 
+    // Android 10+ gives the clipboard only to the app on the screen. If the
+    // user has left SecGram, the code is removed when they come back.
+    private static String copiedCode;
+
+    public static void onAppResumed() {
+        if (copiedCode != null) {
+            // The clipboard opens a moment later, with the window focus.
+            AndroidUtilities.runOnUIThread(() -> clearCopiedCode((ClipboardManager) ApplicationLoader.applicationContext.getSystemService(Context.CLIPBOARD_SERVICE)), 1000);
+        }
+    }
+
+    private static void clearCopiedCode(ClipboardManager clipboard) {
+        if (copiedCode == null || clipboard == null || Build.VERSION.SDK_INT >= 29 && ApplicationLoader.mainInterfacePaused) {
+            return;
+        }
+        try {
+            final ClipData now = clipboard.getPrimaryClip();
+            if (now == null) {
+                return; // Empty or not available yet: try again on the next resume.
+            }
+            if (now.getItemCount() > 0 && now.getItemAt(0).getText() != null && copiedCode.equals(now.getItemAt(0).getText().toString())) {
+                if (Build.VERSION.SDK_INT >= 28) {
+                    clipboard.clearPrimaryClip();
+                } else {
+                    clipboard.setPrimaryClip(ClipData.newPlainText("", ""));
+                }
+            }
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+        copiedCode = null;
+    }
+
     // --------------------------------------------------- Link context
 
-    private static MessageObject lastLinkMessage;
+    private static long lastLinkDialog;
     private static int lastLinkAccount;
     private static long lastLinkTime;
 
     public static void rememberLinkMessage(int account, MessageObject object) {
         lastLinkAccount = account;
-        lastLinkMessage = object;
+        lastLinkDialog = object == null || object.isOut() ? 0 : object.getDialogId();
         lastLinkTime = System.currentTimeMillis();
     }
 
     // True if the link being opened was just pressed in a message of a
     // stranger (private chat with someone not in contacts).
     public static boolean linkFromStranger() {
-        final MessageObject object = lastLinkMessage;
-        if (object == null || System.currentTimeMillis() - lastLinkTime > 5000 || object.isOut()) {
+        if (lastLinkDialog <= 0 || System.currentTimeMillis() - lastLinkTime > 5000) {
             return false;
         }
-        final long dialogId = object.getDialogId();
-        if (dialogId <= 0) {
-            return false;
-        }
-        final TLRPC.User user = MessagesController.getInstance(lastLinkAccount).getUser(dialogId);
+        final TLRPC.User user = MessagesController.getInstance(lastLinkAccount).getUser(lastLinkDialog);
         return user != null && !user.contact && !user.bot && !user.self && !user.verified;
     }
 }

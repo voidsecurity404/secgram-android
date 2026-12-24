@@ -4423,7 +4423,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     }
 
     public void sendMessage(SendMessageParams sendMessageParams) {
-        if (org.telegram.secgram.LoginCodeGuard.check(currentAccount, sendMessageParams.peer, sendMessageParams.message, () -> sendMessage(sendMessageParams))) {
+        // An album is sent by its last item, so its captions can't be held back here.
+        final boolean secgramAlbum = sendMessageParams.params != null && sendMessageParams.params.containsKey("groupId");
+        final String secgramText = !TextUtils.isEmpty(sendMessageParams.message) ? sendMessageParams.message : secgramAlbum ? null : sendMessageParams.caption;
+        if (org.telegram.secgram.LoginCodeGuard.check(currentAccount, sendMessageParams.peer, secgramText, () -> sendMessage(sendMessageParams))) {
             return; // SecGram: the user is sending a login code.
         }
         if (org.telegram.secgram.SecGramConfig.get(org.telegram.secgram.SecGramConfig.NO_LINK_PREVIEWS)) {

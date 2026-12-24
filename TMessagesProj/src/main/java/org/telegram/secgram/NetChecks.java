@@ -48,7 +48,7 @@ public final class NetChecks {
 
     // RDAP registration date + TLS certificate of host:443.
     public static void checkServer(String host, Utilities.Callback<String> done) {
-        Utilities.globalQueue.postRunnable(() -> {
+        SecGramUtils.net().postRunnable(() -> {
             final StringBuilder text = new StringBuilder();
             final Finding.Report report = new Finding.Report();
             try {
@@ -128,7 +128,7 @@ public final class NetChecks {
 
     // HEAD requests following Location headers.
     public static void expandRedirects(String url, Utilities.Callback<String> done) {
-        Utilities.globalQueue.postRunnable(() -> {
+        SecGramUtils.net().postRunnable(() -> {
             final StringBuilder text = new StringBuilder("Цепочка перенаправлений:\n");
             String current = url;
             try {

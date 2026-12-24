@@ -107,6 +107,9 @@ dependencies {
     implementation 'com.google.android.recaptcha:recaptcha:18.7.1'
 
     coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
+
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
 }
 
 android {
@@ -119,6 +122,11 @@ android {
         cmake {
             path 'jni/CMakeLists.txt'
         }
+    }
+
+    // SecGram: tests of the analysis code run on the JVM, without a device.
+    testOptions {
+        unitTests.returnDefaultValues = true
     }
 
     lintOptions {

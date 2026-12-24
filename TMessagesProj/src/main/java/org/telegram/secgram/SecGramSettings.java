@@ -52,7 +52,7 @@ public final class SecGramSettings {
     };
 
     private static void showDomains(Context context) {
-        final android.widget.EditText field = new android.widget.EditText(context);
+        final android.widget.EditText field = SecGramUtils.themed(new android.widget.EditText(context));
         field.setText(ThreatData.domainListsText());
         field.setHint("+mycompany.uz\n-evil-phish.top");
         field.setMinLines(5);
@@ -60,7 +60,7 @@ public final class SecGramSettings {
         final LinearLayout box = new LinearLayout(context);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(AndroidUtilities.dp(24), AndroidUtilities.dp(8), AndroidUtilities.dp(24), 0);
-        final android.widget.TextView about = new android.widget.TextView(context);
+        final android.widget.TextView about = SecGramUtils.themed(new android.widget.TextView(context));
         about.setText("По одному домену в строке: «+домен» — доверенный, «-домен» — запрещённый. Поддомены учитываются.");
         box.addView(about);
         box.addView(field);
@@ -73,7 +73,7 @@ public final class SecGramSettings {
     }
 
     private static void showWatchlist(Context context) {
-        final android.widget.EditText field = new android.widget.EditText(context);
+        final android.widget.EditText field = SecGramUtils.themed(new android.widget.EditText(context));
         field.setText(SecGramWatcher.watchlistText());
         field.setHint("mycompany.uz\n10.20.30.40\nre:пароль|parol");
         field.setMinLines(5);
@@ -82,7 +82,7 @@ public final class SecGramSettings {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(AndroidUtilities.dp(24), AndroidUtilities.dp(8), AndroidUtilities.dp(24), 0);
         box.addView(field);
-        final android.widget.TextView hits = new android.widget.TextView(context);
+        final android.widget.TextView hits = SecGramUtils.themed(new android.widget.TextView(context));
         final String text = SecGramWatcher.hitsText();
         hits.setText(text.isEmpty() ? "Совпадений пока нет." : "Последние совпадения:\n" + text);
         hits.setTextIsSelectable(true);

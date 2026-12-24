@@ -33,6 +33,9 @@ public final class ContainerAnalyzer {
         boolean encrypted;
     }
 
+    private static final int MAX_ENTRY = 64 * 1024 * 1024;
+    private static final int MAX_MACRO_OUTPUT = 32 * 1024 * 1024;
+
     private ContainerAnalyzer() {
     }
 
@@ -90,7 +93,7 @@ public final class ContainerAnalyzer {
     }
 
     static byte[] readZipEntry(byte[] b, ZipEntry entry) {
-        if (entry.encrypted || entry.size > 64L * 1024 * 1024 || u32(b, entry.offset) != 0x04034b50L) {
+        if (entry.encrypted || entry.size > MAX_ENTRY || u32(b, entry.offset) != 0x04034b50L) {
             return null;
         }
         final long start = entry.offset + 30 + u16(b, entry.offset + 26) + u16(b, entry.offset + 28);
@@ -107,7 +110,7 @@ public final class ContainerAnalyzer {
         final Inflater inflater = new Inflater(true);
         try {
             inflater.setInput(b, (int) start, (int) entry.compressedSize);
-            final ByteArrayOutputStream out = new ByteArrayOutputStream((int) Math.max(16, entry.size));
+            final ByteArrayOutputStream out = new ByteArrayOutputStream((int) Math.max(16, Math.min(entry.size, 1 << 20)));
             final byte[] buffer = new byte[65536];
             while (!inflater.finished()) {
                 final int n = inflater.inflate(buffer);
@@ -115,6 +118,9 @@ public final class ContainerAnalyzer {
                     break;
                 }
                 out.write(buffer, 0, n);
+                if (out.size() > MAX_ENTRY) {
+                    return null; // The declared size was a lie.
+                }
             }
             return out.toByteArray();
         } catch (Exception e) {
@@ -126,6 +132,10 @@ public final class ContainerAnalyzer {
 
     private static boolean officeInternal(String name) {
         return name.endsWith(".bin") && (name.startsWith("word/") || name.startsWith("xl/") || name.startsWith("ppt/"));
+    }
+
+    private static List<String> firstTen(List<String> list) {
+        return list.subList(0, Math.min(10, list.size()));
     }
 
     public static Result analyzeZip(byte[] b) {
@@ -171,16 +181,16 @@ public final class ContainerAnalyzer {
             }
         }
         if (!disguised.isEmpty()) {
-            result.add(Finding.Severity.CRITICAL, "Замаскированные файлы внутри: " + Finding.join(", ", disguised));
+            result.add(Finding.Severity.CRITICAL, "Замаскированные файлы внутри: " + Finding.join(", ", firstTen(disguised)));
         }
         if (!executables.isEmpty()) {
-            result.add(Finding.Severity.HIGH, "Исполняемые файлы внутри: " + Finding.join(", ", executables.subList(0, Math.min(10, executables.size()))));
+            result.add(Finding.Severity.HIGH, "Исполняемые файлы внутри: " + Finding.join(", ", firstTen(executables)));
         }
         if (encrypted > 0) {
             result.add(Finding.Severity.WARNING, "Файлов под паролем: " + encrypted + ". Антивирус не может проверить зашифрованное содержимое.");
         }
         if (!traversal.isEmpty()) {
-            result.add(Finding.Severity.HIGH, "Пути с выходом из папки (Zip Slip): " + Finding.join(", ", traversal));
+            result.add(Finding.Severity.HIGH, "Пути с выходом из папки (Zip Slip): " + Finding.join(", ", firstTen(traversal)));
         }
         if (total > 512L * 1024 * 1024 && total / Math.max(1, b.length) > 100) {
             result.add(Finding.Severity.WARNING, "Возможная ZIP-бомба: распакованный размер в сотни раз больше архива.");
@@ -189,12 +199,48 @@ public final class ContainerAnalyzer {
         return result;
     }
 
+    // PDF text without the compressed streams: random bytes in them look
+    // like "/JS" or "#4a" now and then. Readable streams are kept, so a
+    // fake "stream" word can't hide the objects after it.
+    private static String pdfStructure(byte[] b) {
+        final String s = latin1(b);
+        final StringBuilder result = new StringBuilder();
+        int from = 0;
+        while (true) {
+            final int stream = s.indexOf("stream", from);
+            final int end = stream < 0 ? -1 : s.indexOf("endstream", stream + 6);
+            if (end < 0) {
+                return result.append(s, from, s.length()).toString();
+            }
+            int binary = 0;
+            for (int i = stream + 6; i < end; ++i) {
+                final char c = s.charAt(i);
+                if (c > 0x7E || (c < 0x20 && c != '\n' && c != '\r' && c != '\t')) {
+                    ++binary;
+                }
+            }
+            result.append(s, from, binary * 10L > end - stream ? stream + 6 : end);
+            from = end + 9;
+        }
+    }
+
     public static Result analyzePdf(byte[] b) {
         final Result result = new Result();
-        final String s = latin1(b);
+        String s = pdfStructure(b);
+        // "#20" in a font name is normal, an encoded letter is not.
+        boolean obfuscated = false;
+        final Matcher escape = Pattern.compile("#([0-9A-Fa-f]{2})").matcher(s);
+        final StringBuffer decoded = new StringBuffer();
+        while (escape.find()) {
+            final char c = (char) Integer.parseInt(escape.group(1), 16);
+            final boolean letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+            obfuscated |= letter;
+            escape.appendReplacement(decoded, letter ? String.valueOf(c) : Matcher.quoteReplacement(escape.group()));
+        }
+        s = escape.appendTail(decoded).toString();
         final int js = count(s, "/JavaScript") + count(s, "/JS");
         final int launch = count(s, "/Launch");
-        final int embedded = count(s, "/EmbeddedFile");
+        final int embedded = count(s, "/EmbeddedFile") + count(s, "/EmbeddedFiles");
         final int open = count(s, "/OpenAction") + count(s, "/AA");
         if (js > 0) {
             result.add(Finding.Severity.HIGH, "Содержит JavaScript (" + js + ") — может выполнять код при открытии.");
@@ -214,7 +260,7 @@ public final class ContainerAnalyzer {
         if (count(s, "/SubmitForm") > 0) {
             result.add(Finding.Severity.WARNING, "Форма отправляет данные на сервер (/SubmitForm).");
         }
-        if (Pattern.compile("/[A-Za-z]*#[0-9A-Fa-f]{2}").matcher(s).find()) {
+        if (obfuscated) {
             result.add(Finding.Severity.HIGH, "Имена объектов закодированы (#xx) — обфускация.");
         }
         final Matcher uri = Pattern.compile("/URI\\s*\\(([^)]{4,500})\\)").matcher(s);
@@ -239,7 +285,10 @@ public final class ContainerAnalyzer {
     private static int count(String s, String key) {
         int result = 0;
         for (int i = s.indexOf(key); i >= 0; i = s.indexOf(key, i + key.length())) {
-            ++result;
+            final char next = i + key.length() < s.length() ? s.charAt(i + key.length()) : ' ';
+            if (!Character.isLetterOrDigit(next)) {
+                ++result; // "/JS", but not "/JSomething".
+            }
         }
         return result;
     }
@@ -416,13 +465,16 @@ public final class ContainerAnalyzer {
         }
         final List<String> sources = new ArrayList<>();
         int attempts = 0;
+        int budget = MAX_MACRO_OUTPUT;
         for (int i = 0; i + 3 < data.length; ++i) {
             if (data[i] != 0x01 || ((u16(data, i + 1) >> 12) & 7) != 3) {
                 continue;
-            } else if (++attempts > 5000) {
+            } else if (++attempts > 5000 || budget <= 0) {
                 break;
             }
-            final String code = latin1(decompressOvba(data, i, 1024 * 1024));
+            final byte[] unpacked = decompressOvba(data, i, 1024 * 1024);
+            budget -= unpacked.length;
+            final String code = latin1(unpacked);
             if (code.contains("Attribute VB_")) {
                 sources.add(code);
                 i += 16;
@@ -455,7 +507,7 @@ public final class ContainerAnalyzer {
             }
         }
         result.add(severity, "Макросы VBA: " + sources.size() + " модул(ей). Подозрительное: " + (found.isEmpty() ? "—" : Finding.join(", ", found)));
-        final List<IocExtractor.Ioc> iocs = IocExtractor.extract(code);
+        final List<IocExtractor.Ioc> iocs = IocExtractor.extract(code.length() > 256 * 1024 ? code.substring(0, 256 * 1024) : code);
         if (!iocs.isEmpty()) {
             result.add(Finding.Severity.HIGH, "Адреса в коде макроса: " + IocExtractor.defang(iocs.get(0)) + (iocs.size() > 1 ? " (+" + (iocs.size() - 1) + ")" : ""));
         }

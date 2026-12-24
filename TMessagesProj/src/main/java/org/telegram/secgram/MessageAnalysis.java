@@ -64,7 +64,7 @@ public final class MessageAnalysis {
         if (chat == null) {
             return "id " + id;
         }
-        final StringBuilder b = new StringBuilder(chat.title).append("  [id ").append(id).append("]");
+        final StringBuilder b = new StringBuilder(String.valueOf(chat.title)).append("  [id ").append(id).append("]");
         if (chat.username != null) {
             b.append("  @").append(chat.username);
         }
@@ -111,6 +111,46 @@ public final class MessageAnalysis {
         if (activity == null || object == null || object.messageOwner == null) {
             return;
         }
+        final TLRPC.Message message = object.messageOwner;
+        final long fromId = object.getFromChatId();
+        final boolean document = object.getDocument() != null;
+        // Files and saved names are read in the background.
+        SecGramUtils.work().postRunnable(() -> {
+            final java.io.File local = org.telegram.messenger.FileLoader.getInstance(account).getPathToMessage(message);
+            final String history = fromId == 0 ? "" : SecGramTools.nameHistory(account, fromId);
+            final String note = fromId == 0 ? "" : SecGramTools.note(account, fromId);
+            final String content = document ? contentText(local) : "";
+            AndroidUtilities.runOnUIThread(() -> {
+                if (AndroidUtilities.isSafeToShow(activity)) {
+                    show(activity, account, object, local, history, note, content);
+                }
+            });
+        });
+    }
+
+    private static String contentText(java.io.File local) {
+        final StringBuilder text = new StringBuilder();
+        if (local == null || !local.exists() || local.length() > 64L * 1024 * 1024 || !FileGuard.isContainer(FileGuard.readHead(local))) {
+            return "";
+        }
+        try {
+            final ContainerAnalyzer.Result container = ContainerAnalyzer.analyze(SecGramUtils.readFully(local));
+            if (!container.findings.isEmpty() || !container.summary.isEmpty()) {
+                text.append("\nСодержимое файла: ").append(container.verdict()).append('\n');
+                for (Finding f : container.findings) {
+                    text.append(f.severity.mark).append(' ').append(f.text).append('\n');
+                }
+                if (!container.summary.isEmpty()) {
+                    text.append(container.summary.length() > 1200 ? container.summary.substring(0, 1200) + "…" : container.summary).append('\n');
+                }
+            }
+        } catch (Throwable e) {
+            text.append("\nСодержимое файла: не удалось проверить.\n");
+        }
+        return text.toString();
+    }
+
+    private static void show(Activity activity, int account, MessageObject object, java.io.File local, String history, String note, String content) {
         final MessagesController controller = MessagesController.getInstance(account);
         final TLRPC.Message message = object.messageOwner;
         final long dialogId = object.getDialogId();
@@ -206,11 +246,9 @@ public final class MessageAnalysis {
             risk.add(Finding.Severity.HIGH, "Имя совпадает с вашим контактом «" + impersonated + "», но это ДРУГОЙ аккаунт (ID " + fromId + "). Классическая подмена знакомого.");
         }
         if (fromId != 0) {
-            final String history = SecGramTools.nameHistory(account, fromId);
             if (!history.isEmpty()) {
                 text.append("\nИстория имён отправителя:\n").append(history);
             }
-            final String note = SecGramTools.note(account, fromId);
             if (!note.isEmpty()) {
                 text.append("\n📝 Ваша заметка: ").append(note).append('\n');
             }
@@ -259,33 +297,7 @@ public final class MessageAnalysis {
             text.append("\nДекодирование:\n").append(decoded);
         }
 
-        final java.io.File local = org.telegram.messenger.FileLoader.getInstance(account).getPathToMessage(message);
-        // Only containers, and not huge ones: this runs on the UI thread.
-        if (object.getDocument() != null && local != null && local.exists() && local.length() <= 16L * 1024 * 1024
-            && FileGuard.isContainer(FileGuard.readHead(local))) {
-            try (java.io.InputStream in = new java.io.FileInputStream(local)) {
-                final byte[] data = new byte[(int) local.length()];
-                int read = 0;
-                while (read < data.length) {
-                    final int n = in.read(data, read, data.length - read);
-                    if (n <= 0) {
-                        break;
-                    }
-                    read += n;
-                }
-                final ContainerAnalyzer.Result container = ContainerAnalyzer.analyze(data);
-                if (!container.findings.isEmpty() || !container.summary.isEmpty()) {
-                    text.append("\nСодержимое файла: ").append(container.verdict()).append('\n');
-                    for (Finding f : container.findings) {
-                        text.append(f.severity.mark).append(' ').append(f.text).append('\n');
-                    }
-                    if (!container.summary.isEmpty()) {
-                        text.append(container.summary.length() > 1200 ? container.summary.substring(0, 1200) + "…" : container.summary).append('\n');
-                    }
-                }
-            } catch (Throwable ignore) {
-            }
-        }
+        text.append(content);
 
         final String all = text.toString();
         new AlertDialog.Builder(activity)
@@ -315,7 +327,7 @@ public final class MessageAnalysis {
         }
         if (hasFile) {
             items.add("Хеши файла и VirusTotal");
-            actions.add(() -> org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {
+            actions.add(() -> SecGramUtils.work().postRunnable(() -> {
                 final String[] hashes = SecGramTools.fileHashes(local);
                 AndroidUtilities.runOnUIThread(() -> {
                     if (hashes == null) {

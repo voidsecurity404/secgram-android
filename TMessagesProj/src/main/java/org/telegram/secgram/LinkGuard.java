@@ -4,6 +4,7 @@
  */
 package org.telegram.secgram;
 
+import android.app.Activity;
 import android.content.Context;
 import android.net.Uri;
 import android.text.SpannableStringBuilder;
@@ -13,10 +14,19 @@ import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.Utilities;
 import org.telegram.ui.ActionBar.AlertDialog;
 
+import java.util.Locale;
+
 // Shows the link analysis before an external link is opened.
 public final class LinkGuard {
 
+    private static final long APPROVAL_TIME = 60000;
+
     private static boolean bypass;
+
+    // Browser opens some links again after a request to the server
+    // (telegra.ph, t.me): the user must not be asked twice.
+    private static String approvedUrl;
+    private static long approvedAt;
 
     private LinkGuard() {
     }
@@ -27,11 +37,15 @@ public final class LinkGuard {
         if (bypass || context == null || uri == null) {
             return false;
         }
-        final String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
-        if (!scheme.equals("http") && !scheme.equals("https") && !scheme.equals("javascript") && !scheme.equals("data")) {
+        final String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+        final String url = uri.toString();
+        final boolean noScheme = scheme.isEmpty() && url.contains(".");
+        if (!noScheme && !scheme.equals("http") && !scheme.equals("https") && !scheme.equals("javascript") && !scheme.equals("data")) {
             return false;
         }
-        final String url = uri.toString();
+        if (url.equals(approvedUrl) && Math.abs(System.currentTimeMillis() - approvedAt) < APPROVAL_TIME) {
+            return false;
+        }
         final UrlAnalyzer.UrlReport report = UrlAnalyzer.analyze(url);
         switch (ThreatData.listed(report.asciiHost)) {
             case ALLOWED:
@@ -60,11 +74,22 @@ public final class LinkGuard {
             }
             return false;
         }
-        show(context, report, url, open, target);
+        final Activity activity = SecGramUtils.aliveActivity(context);
+        if (activity == null) {
+            // Nowhere to ask: only really dangerous links are stopped.
+            if (!report.atLeast(Finding.Severity.HIGH)) {
+                return false;
+            }
+            SecGramUtils.toast("SecGram: опасная ссылка не открыта\n" + defang(url));
+            return true;
+        }
+        show(activity, report, url, open, target);
         return true;
     }
 
     private static void openBypassed(Utilities.Callback<Uri> open, Uri target) {
+        approvedUrl = target.toString();
+        approvedAt = System.currentTimeMillis();
         bypass = true;
         try {
             open.run(target);

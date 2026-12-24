@@ -14,21 +14,30 @@ import org.telegram.messenger.Utilities;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
-import java.io.FileWriter;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.text.SimpleDateFormat;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 // Own allow / block domain lists and public phishing feeds
 // (OpenPhish, Phishing Army) checked locally by the link guard.
 public final class ThreatData {
 
     public enum Listed { NONE, ALLOWED, BLOCKED }
+
+    // Feeds list single bad pages there, not the whole service.
+    private static final Set<String> SHARED = new HashSet<>(Arrays.asList((
+        "google.com github.com dropbox.com microsoft.com sharepoint.com live.com t.me telegram.me telegra.ph "
+        + "youtube.com facebook.com instagram.com x.com twitter.com linkedin.com forms.gle goo.gl bit.ly "
+        + "githubusercontent.com googleusercontent.com amazonaws.com windows.net office.com notion.site "
+        + "canva.com docusign.net archive.org ipfs.io").split(" ")));
 
     private static Map<String, String> feedHosts;
 
@@ -97,6 +106,24 @@ public final class ThreatData {
         return feedHosts = result;
     }
 
+    // Reads the feeds in advance, so the first link opens without a delay.
+    static void preload() {
+        SecGramUtils.work().postRunnable(ThreatData::feeds);
+    }
+
+    // Host of a feed line, or null if the line must be skipped.
+    static String feedHost(String line) {
+        line = line.trim();
+        if (line.isEmpty() || line.startsWith("#")) {
+            return null;
+        }
+        final String host = UrlAnalyzer.analyze(line).asciiHost;
+        if (host.indexOf('.') < 0 || SHARED.contains(UrlAnalyzer.registrableDomain(host))) {
+            return null;
+        }
+        return host;
+    }
+
     // Name of the feed listing this host or one of its parents.
     public static String feedMatch(String host) {
         if (host == null || host.isEmpty()) {
@@ -129,15 +156,17 @@ public final class ThreatData {
 
     // Downloads the feeds, done(count, error) on the UI thread.
     public static void updateFeeds(Utilities.Callback2<Integer, String> done) {
-        Utilities.globalQueue.postRunnable(() -> {
+        SecGramUtils.net().postRunnable(() -> {
             final String[][] sources = {
                 { "OpenPhish", "https://openphish.com/feed.txt" },
                 { "Phishing Army", "https://phishing.army/download/phishing_army_blocklist.txt" },
             };
-            final StringBuilder out = new StringBuilder();
+            final Map<String, String> result = new HashMap<>();
+            final Map<String, String> old = feeds();
             final StringBuilder errors = new StringBuilder();
             int count = 0;
             for (String[] source : sources) {
+                final Map<String, String> loaded = new HashMap<>();
                 HttpURLConnection connection = null;
                 try {
                     connection = (HttpURLConnection) new URL(source[1]).openConnection();
@@ -146,39 +175,45 @@ public final class ThreatData {
                     try (BufferedReader reader = new BufferedReader(new InputStreamReader(connection.getInputStream()))) {
                         String line;
                         while ((line = reader.readLine()) != null) {
-                            line = line.trim();
-                            if (line.isEmpty() || line.startsWith("#")) {
-                                continue;
+                            // Phishing Army lists plain hosts, OpenPhish full addresses.
+                            final String host = line.contains("://") ? feedHost(line) : line.trim().toLowerCase(Locale.ROOT);
+                            if (host != null && !host.isEmpty() && !host.startsWith("#") && !SHARED.contains(host)) {
+                                loaded.put(host, source[0]);
                             }
-                            String host = line;
-                            if (line.contains("://")) {
-                                host = line.replaceFirst("(?i)^[a-z]+://", "").replaceFirst("[/?#:].*$", "");
-                                // Shared services list one bad path, not the whole host.
-                                final String reg = UrlAnalyzer.registrableDomain(host);
-                                if (!reg.equals(host.toLowerCase(Locale.ROOT)) && (reg.equals("google.com") || reg.equals("github.com") || reg.equals("dropbox.com") || reg.equals("microsoft.com") || reg.equals("sharepoint.com"))) {
-                                    continue;
-                                }
-                            }
-                            out.append(source[0]).append('\t').append(host.toLowerCase(Locale.ROOT)).append('\n');
-                            ++count;
                         }
                     }
                 } catch (Exception e) {
+                    loaded.clear();
                     errors.append(source[0]).append(": ").append(e.getMessage()).append("; ");
                 } finally {
                     if (connection != null) {
                         connection.disconnect();
                     }
                 }
+                count += loaded.size();
+                if (loaded.isEmpty()) {
+                    // This source failed: keep what it gave the last time.
+                    for (Map.Entry<String, String> entry : old.entrySet()) {
+                        if (entry.getValue().equals(source[0])) {
+                            result.put(entry.getKey(), entry.getValue());
+                        }
+                    }
+                } else {
+                    result.putAll(loaded);
+                }
             }
             if (count > 0) {
-                try (FileWriter writer = new FileWriter(feedFile())) {
-                    writer.write(out.toString());
+                final StringBuilder out = new StringBuilder();
+                for (Map.Entry<String, String> entry : result.entrySet()) {
+                    out.append(entry.getValue()).append('\t').append(entry.getKey()).append('\n');
+                }
+                try {
+                    SecGramUtils.writeAtomically(feedFile(), out.toString());
                 } catch (Exception e) {
                     errors.append(e.getMessage());
                 }
                 synchronized (ThreatData.class) {
-                    feedHosts = null;
+                    feedHosts = result;
                 }
             }
             final int total = count;

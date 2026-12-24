@@ -6,6 +6,7 @@ package org.telegram.secgram;
 
 import android.app.Activity;
 
+import org.telegram.messenger.AndroidUtilities;
 import org.telegram.ui.ActionBar.AlertDialog;
 
 import java.io.File;
@@ -53,6 +54,8 @@ public final class FileGuard {
         { "QUERY_ALL_PACKAGES", "NOTICE", "видеть все приложения (поиск банков)" },
     };
 
+    private static final long MAX_CONTENT = 64L * 1024 * 1024;
+
     private static boolean bypass;
 
     private FileGuard() {
@@ -70,24 +73,35 @@ public final class FileGuard {
         return analyzeName(name).atLeast(Finding.Severity.HIGH);
     }
 
+    // The name without invisible characters.
+    private static String clean(String name) {
+        final StringBuilder result = new StringBuilder();
+        for (int i = 0; i < name.length(); ++i) {
+            final char c = name.charAt(i);
+            if (!isBidi(c) && c != 0x200B && c != 0x200C && c != 0x200D && c != 0xFEFF) {
+                result.append(c);
+            }
+        }
+        return result.toString();
+    }
+
+    private static String extension(String name) {
+        final String file = clean(name);
+        final int dot = file.lastIndexOf('.');
+        return dot < 0 ? "" : file.substring(dot + 1).trim().toLowerCase(Locale.ROOT);
+    }
+
     public static Finding.Report analyzeName(String name) {
         final Finding.Report result = new Finding.Report();
         if (name == null) {
             return result;
         }
-        final StringBuilder clean = new StringBuilder();
         boolean bidi = false;
         for (int i = 0; i < name.length(); ++i) {
-            final char c = name.charAt(i);
-            if (isBidi(c)) {
-                bidi = true;
-            } else if (c != 0x200B && c != 0x200C && c != 0x200D && c != 0xFEFF) {
-                clean.append(c);
-            }
+            bidi |= isBidi(name.charAt(i));
         }
-        final String file = clean.toString();
-        final int dot = file.lastIndexOf('.');
-        final String ext = dot < 0 ? "" : file.substring(dot + 1).trim().toLowerCase(Locale.ROOT);
+        final String file = clean(name);
+        final String ext = extension(name);
         if (bidi) {
             result.add(Finding.Severity.CRITICAL, "Имя содержит символы смены направления текста (RTLO), маскирующие расширение. Настоящее расширение — «." + ext + "».");
         }
@@ -201,14 +215,18 @@ public final class FileGuard {
             }
             final java.util.Enumeration<? extends ZipEntry> entries = zip.entries();
             final List<String> hidden = new ArrayList<>();
+            final Set<String> protectors = new LinkedHashSet<>();
             while (entries.hasMoreElements()) {
                 final String name = entries.nextElement().getName().toLowerCase(Locale.ROOT);
                 if ((name.startsWith("assets/") || name.startsWith("res/raw/"))
                     && (name.endsWith(".dex") || name.endsWith(".jar") || name.endsWith(".apk"))) {
                     hidden.add(name);
                 } else if (name.startsWith("lib/") && (name.contains("libjiagu") || name.contains("libsecexe") || name.contains("libdexhelper") || name.contains("libprotectclass"))) {
-                    result.add(Finding.Severity.WARNING, "Упакован протектором (" + name.substring(name.lastIndexOf('/') + 1) + ") — код скрыт от анализа.");
+                    protectors.add(name.substring(name.lastIndexOf('/') + 1)); // Once for all ABIs.
                 }
+            }
+            if (!protectors.isEmpty()) {
+                result.add(Finding.Severity.WARNING, "Упакован протектором (" + Finding.join(", ", protectors) + ") — код скрыт от анализа.");
             }
             if (!hidden.isEmpty()) {
                 result.add(Finding.Severity.HIGH, "Скрытый код в ресурсах: " + Finding.join(", ", hidden.subList(0, Math.min(5, hidden.size()))));
@@ -248,60 +266,78 @@ public final class FileGuard {
         }
     }
 
-    // Returns true if the opening was taken over by a warning.
+    // Returns true if the opening was taken over: a warning is shown, or
+    // `open` is called when the content is checked and found safe.
     public static boolean intercept(Activity activity, File file, String fileName, Runnable open) {
         if (bypass || activity == null || file == null || !SecGramConfig.get(SecGramConfig.FILE_GUARD)) {
             return false;
         }
-        // SecGram's own update, already checked to be signed with our key.
-        if (file.getAbsolutePath().contains("/secgram_update/")) {
-            return false;
-        }
         final String name = fileName != null ? fileName : file.getName();
         final Finding.Report report = analyzeName(name);
-        final StringBuilder summary = new StringBuilder();
-        boolean isApk = name.toLowerCase(Locale.ROOT).endsWith(".apk");
-        final byte[] head = new byte[4];
-        try (InputStream in = new java.io.FileInputStream(file)) {
-            if (in.read(head) == 4 && head[0] == 'P' && head[1] == 'K' && head[2] == 3 && head[3] == 4) {
-                try (ZipFile zip = new ZipFile(file)) {
-                    if (zip.getEntry("AndroidManifest.xml") != null) {
-                        if (!isApk) {
-                            report.add(Finding.Severity.CRITICAL, "Это на самом деле приложение Android (APK), хотя имя «" + name + "».");
-                        }
-                        isApk = true;
-                    }
-                }
-            } else if (head[0] == 'M' && head[1] == 'Z' && !name.toLowerCase(Locale.ROOT).matches(".*\\.(exe|dll|scr|com|sys)$")) {
-                report.add(Finding.Severity.CRITICAL, "Содержимое — программа Windows (PE), а имя «" + name + "». Файл замаскирован.");
-            }
-        } catch (Exception ignore) {
+        if (!isContainer(readHead(file))) {
+            return decide(activity, name, report, "", false, open);
         }
-        if (isApk) {
-            final Finding.Report apk = analyzeApk(file, summary);
-            report.findings.addAll(apk.findings);
-        } else if (isContainer(head) && file.length() <= 64L * 1024 * 1024) {
-            // Only archives, documents and programs are read whole.
-            try (InputStream in = new java.io.FileInputStream(file)) {
-                final byte[] data = new byte[(int) file.length()];
-                int read = 0;
-                while (read < data.length) {
-                    final int n = in.read(data, read, data.length - read);
-                    if (n <= 0) {
-                        break;
-                    }
-                    read += n;
-                }
-                final ContainerAnalyzer.Result container = ContainerAnalyzer.analyze(data);
-                report.findings.addAll(container.findings);
-                if (!container.summary.isEmpty()) {
-                    summary.append(container.summary.length() > 1500 ? container.summary.substring(0, 1500) + "…" : container.summary);
-                }
-            } catch (Throwable ignore) {
+        // Large archives take seconds to check: never on the UI thread.
+        final AlertDialog progress = new AlertDialog(activity, AlertDialog.ALERT_TYPE_SPINNER);
+        progress.setCanCancel(false);
+        final Runnable showProgress = progress::show;
+        AndroidUtilities.runOnUIThread(showProgress, 300);
+        SecGramUtils.work().postRunnable(() -> {
+            final StringBuilder summary = new StringBuilder();
+            boolean apk = false;
+            try {
+                apk = inspect(file, name, report, summary);
+            } catch (Throwable e) {
+                report.add(Finding.Severity.NOTICE, "Не удалось проверить содержимое файла.");
             }
+            final boolean isApk = apk;
+            AndroidUtilities.runOnUIThread(() -> {
+                AndroidUtilities.cancelRunOnUIThread(showProgress);
+                try {
+                    progress.dismiss();
+                } catch (Exception ignore) {
+                }
+                if (AndroidUtilities.isSafeToShow(activity) && !decide(activity, name, report, summary.toString(), isApk, open)) {
+                    runTrusted(open);
+                }
+            });
+        });
+        return true;
+    }
+
+    // Adds findings about the content, returns true for Android apps.
+    private static boolean inspect(File file, String name, Finding.Report report, StringBuilder summary) throws Exception {
+        final String lower = name.toLowerCase(Locale.ROOT);
+        final byte[] head = readHead(file);
+        boolean apk = lower.endsWith(".apk");
+        if (head[0] == 'P') {
+            try (ZipFile zip = new ZipFile(file)) {
+                if (zip.getEntry("AndroidManifest.xml") != null) {
+                    if (!apk && !lower.matches("(?s).*\\.(apks|xapk|apkm|aab)$")) {
+                        report.add(Finding.Severity.CRITICAL, "Это на самом деле приложение Android (APK), хотя имя «" + name + "».");
+                    }
+                    apk = true;
+                }
+            } catch (Exception ignore) {
+                // Not a valid archive; analyzed below as far as possible.
+            }
+        } else if (head[0] == 'M' && !lower.matches("(?s).*\\.(exe|dll|scr|com|sys|cpl)$")) {
+            report.add(Finding.Severity.CRITICAL, "Содержимое — программа Windows (PE), а имя «" + name + "». Файл замаскирован.");
         }
+        if (apk) {
+            report.findings.addAll(analyzeApk(file, summary).findings);
+        } else if (file.length() <= MAX_CONTENT) {
+            final ContainerAnalyzer.Result container = ContainerAnalyzer.analyze(SecGramUtils.readFully(file));
+            report.findings.addAll(container.findings);
+            summary.append(container.summary.length() > 1500 ? container.summary.substring(0, 1500) + "…" : container.summary);
+        }
+        return apk;
+    }
+
+    // Shows a warning and returns true if the file must not just be opened.
+    private static boolean decide(Activity activity, String name, Finding.Report report, String summary, boolean isApk, Runnable open) {
         final boolean blocked = SecGramConfig.get(SecGramConfig.BLOCK_EXECUTABLES)
-            && EXECUTABLE.contains(name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT));
+            && (isApk || EXECUTABLE.contains(extension(name)));
         if (!report.atLeast(Finding.Severity.HIGH) && !blocked) {
             return false;
         }

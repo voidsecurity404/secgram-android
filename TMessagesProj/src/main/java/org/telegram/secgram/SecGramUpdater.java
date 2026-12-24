@@ -18,7 +18,6 @@ import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.BuildConfig;
 import org.telegram.messenger.FileLog;
-import org.telegram.messenger.Utilities;
 import org.telegram.ui.ActionBar.AlertDialog;
 
 import java.io.ByteArrayOutputStream;
@@ -125,7 +124,6 @@ public final class SecGramUpdater {
         if (System.currentTimeMillis() - last < CHECK_INTERVAL) {
             return;
         }
-        prefs().edit().putLong("update_check_time", System.currentTimeMillis()).apply();
         check(activity, false);
     }
 
@@ -134,7 +132,7 @@ public final class SecGramUpdater {
             return;
         }
         checking = true;
-        Utilities.globalQueue.postRunnable(() -> {
+        SecGramUtils.net().postRunnable(() -> {
             Release release = null;
             String error = null;
             try {
@@ -146,6 +144,10 @@ public final class SecGramUpdater {
             final String failure = error;
             AndroidUtilities.runOnUIThread(() -> {
                 checking = false;
+                if (result != null && !result.version.isEmpty()) {
+                    // Without a network the next start tries again.
+                    prefs().edit().putLong("update_check_time", System.currentTimeMillis()).apply();
+                }
                 if (result == null || result.version.isEmpty()) {
                     if (manual) {
                         Toast.makeText(activity, "Не удалось проверить обновления: " + failure, Toast.LENGTH_LONG).show();
@@ -188,35 +190,73 @@ public final class SecGramUpdater {
             .show();
     }
 
+    // Must be listed in res/xml/provider_paths.xml, or the installer
+    // can't read the file.
+    private static File folder(Context context) {
+        return new File(context.getCacheDir(), "secgram_update");
+    }
+
+    private static void deleteDownloads(Context context) {
+        final File[] files = folder(context).listFiles();
+        if (files != null) {
+            for (File file : files) {
+                file.delete();
+            }
+        }
+    }
+
+    // The APK is about 100 MB: remove it once its version is installed.
+    static void deleteInstalled(Context context) {
+        final File[] files = folder(context).listFiles();
+        if (files != null) {
+            for (File file : files) {
+                final String version = file.getName().replaceFirst("^SecGram-", "").replaceFirst("\\.apk$", "");
+                if (compare(version, currentVersion()) <= 0) {
+                    file.delete();
+                }
+            }
+        }
+    }
+
+    private static void fetch(Release release, File file) throws Exception {
+        final HttpURLConnection connection = (HttpURLConnection) new URL(release.apkUrl).openConnection();
+        connection.setInstanceFollowRedirects(true);
+        connection.setConnectTimeout(15000);
+        connection.setReadTimeout(60000);
+        connection.setRequestProperty("User-Agent", "SecGram-Android/" + currentVersion());
+        try (InputStream in = connection.getInputStream(); OutputStream out = new FileOutputStream(file)) {
+            final byte[] buffer = new byte[65536];
+            int read;
+            while ((read = in.read(buffer)) > 0) {
+                out.write(buffer, 0, read);
+            }
+        } finally {
+            connection.disconnect();
+        }
+        if (release.apkSize > 0 && file.length() != release.apkSize) {
+            file.delete();
+            throw new Exception("файл скачан не полностью, попробуйте ещё раз");
+        }
+    }
+
     private static void download(Activity activity, Release release) {
         final AlertDialog progress = new AlertDialog(activity, AlertDialog.ALERT_TYPE_SPINNER);
         progress.setCanCancel(false);
         progress.show();
-        Utilities.globalQueue.postRunnable(() -> {
+        SecGramUtils.net().postRunnable(() -> {
             File file = null;
             String error = null;
             try {
-                final File folder = new File(activity.getCacheDir(), "secgram_update");
+                final File folder = folder(activity);
                 folder.mkdirs();
-                for (File old : folder.listFiles() == null ? new File[0] : folder.listFiles()) {
-                    old.delete();
-                }
                 file = new File(folder, "SecGram-" + release.version + ".apk");
-                HttpURLConnection connection = (HttpURLConnection) new URL(release.apkUrl).openConnection();
-                connection.setInstanceFollowRedirects(true);
-                connection.setConnectTimeout(15000);
-                connection.setReadTimeout(60000);
-                connection.setRequestProperty("User-Agent", "SecGram-Android/" + currentVersion());
-                try (InputStream in = connection.getInputStream(); OutputStream out = new FileOutputStream(file)) {
-                    final byte[] buffer = new byte[65536];
-                    int read;
-                    while ((read = in.read(buffer)) > 0) {
-                        out.write(buffer, 0, read);
-                    }
-                } finally {
-                    connection.disconnect();
+                // Already downloaded, e.g. before the permission to install was given.
+                final boolean ready = release.apkSize > 0 && file.length() == release.apkSize && sameSigner(activity, file);
+                if (!ready) {
+                    deleteDownloads(activity);
+                    fetch(release, file);
                 }
-                if (!sameSigner(activity, file)) {
+                if (!ready && !sameSigner(activity, file)) {
                     file.delete();
                     file = null;
                     error = "файл подписан чужим ключом — установка отменена.";
@@ -236,6 +276,9 @@ public final class SecGramUpdater {
                 if (apk == null) {
                     Toast.makeText(activity, "Ошибка обновления: " + failure, Toast.LENGTH_LONG).show();
                     return;
+                }
+                if (SecGramUtils.aliveActivity(activity) != activity) {
+                    return; // The window is closed; the file is kept for the next try.
                 }
                 FileGuard.runTrusted(() -> AndroidUtilities.openForView(apk, apk.getName(), "application/vnd.android.package-archive", activity, null, false));
             });

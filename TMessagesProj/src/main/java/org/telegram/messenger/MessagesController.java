@@ -9311,7 +9311,7 @@ public class MessagesController extends BaseController implements NotificationCe
 
     public void deleteMessages(ArrayList<Integer> messages, ArrayList<Long> randoms, TLRPC.EncryptedChat encryptedChat, long dialogId, boolean forAll, int mode, boolean cacheOnly, long taskId, TLObject taskRequest, int topicId, boolean movedToScheduled, int movedToScheduledMessageId) {
         if (forAll && !cacheOnly && taskId == 0 && taskRequest == null && mode == 0 && messages != null && !messages.isEmpty()
-            && org.telegram.secgram.SecGramConfirm.needsRevokeConfirmation()) {
+            && org.telegram.secgram.SecGramConfirm.needsRevokeConfirmation(currentAccount, dialogId, encryptedChat, messages)) {
             org.telegram.secgram.SecGramConfirm.confirmRevoke(messages.size(), () -> deleteMessages(messages, randoms, encryptedChat, dialogId, forAll, mode, cacheOnly, taskId, taskRequest, topicId, movedToScheduled, movedToScheduledMessageId));
             return;
         }

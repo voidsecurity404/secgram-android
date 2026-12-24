@@ -150,10 +150,12 @@ android {
     }
 
     // SecGram: the installed version code follows SecGram releases, so every
-    // release updates over the previous one (1.2.3 -> 9203, x10 + abi).
+    // release updates over the previous one (1.2.3 -> 1010003, x10 + abi).
+    // Up to 1.0.3 it was 8000 + 1000 * major + 100 * minor + patch, where
+    // 1.10.0 and 2.0.0 were equal; the new codes are always larger.
     def secgramParts = SECGRAM_VERSION.tokenize('.').collect { it.replaceAll('[^0-9]', '') as int }
     while (secgramParts.size() < 3) { secgramParts.add(0) }
-    defaultConfig.versionCode = 8000 + secgramParts[0] * 1000 + secgramParts[1] * 100 + secgramParts[2]
+    defaultConfig.versionCode = 8000 + secgramParts[0] * 1000000 + secgramParts[1] * 1000 + secgramParts[2]
 
     applicationVariants.all { variant ->
         variant.outputs.all { output ->

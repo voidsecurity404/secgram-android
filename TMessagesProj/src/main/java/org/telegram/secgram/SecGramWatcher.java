@@ -10,6 +10,7 @@ import android.widget.Toast;
 
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
+import org.telegram.messenger.FileLog;
 import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.NotificationCenter;
@@ -28,7 +29,7 @@ public final class SecGramWatcher implements NotificationCenter.NotificationCent
 
     private static final int MAX_HITS = 100;
     private static boolean started;
-    private static List<Object> terms;
+    private static volatile List<Object> terms;
 
     private final int account;
 
@@ -45,6 +46,12 @@ public final class SecGramWatcher implements NotificationCenter.NotificationCent
             NotificationCenter.getInstance(a).addObserver(new SecGramWatcher(a), NotificationCenter.didReceiveNewMessages);
         }
         SecGramTools.startClipboardGuard();
+        ThreatData.preload();
+        SecGramUtils.work().postRunnable(() -> {
+            final Context context = ApplicationLoader.applicationContext;
+            MetadataStripper.deleteOldCopies(context.getCacheDir());
+            SecGramUpdater.deleteInstalled(context);
+        });
     }
 
     private static SharedPreferences prefs() {
@@ -65,8 +72,9 @@ public final class SecGramWatcher implements NotificationCenter.NotificationCent
     }
 
     private static List<Object> terms() {
-        if (terms != null) {
-            return terms;
+        final List<Object> cached = terms;
+        if (cached != null) {
+            return cached;
         }
         final List<Object> result = new ArrayList<>();
         for (String line : watchlistText().split("\n")) {
@@ -83,7 +91,8 @@ public final class SecGramWatcher implements NotificationCenter.NotificationCent
                 result.add(IocExtractor.refang(line).toLowerCase(Locale.ROOT));
             }
         }
-        return terms = result;
+        terms = result;
+        return result;
     }
 
     private static String match(String text) {
@@ -135,23 +144,34 @@ public final class SecGramWatcher implements NotificationCenter.NotificationCent
             final String chat = dialogId > 0
                 ? userName(controller.getUser(dialogId))
                 : (controller.getChat(-dialogId) != null ? controller.getChat(-dialogId).title : String.valueOf(dialogId));
-            if (SecGramConfig.get(SecGramConfig.SCAM_DETECTOR) && dialogId > 0) {
-                final TLRPC.User user = controller.getUser(dialogId);
-                final boolean stranger = user != null && !user.contact && !user.bot && !user.self && !user.verified;
-                if (stranger) {
-                    final Finding.Report report = ScamDetector.analyze(text, true);
-                    if (report.atLeast(Finding.Severity.WARNING)) {
-                        toast("⚠️ Возможное мошенничество от " + chat + "\n" + report.findings.get(0).text);
-                    }
+            final TLRPC.User user = dialogId > 0 ? controller.getUser(dialogId) : null;
+            final boolean stranger = user != null && !user.contact && !user.bot && !user.self && !user.verified;
+            final int messageId = object.getId();
+            final int date = object.messageOwner.date;
+            // Slow for long texts and user expressions: not on the UI thread.
+            SecGramUtils.watch().postRunnable(() -> {
+                try {
+                    check(dialogId, chat, stranger, messageId, date, text);
+                } catch (Throwable e) {
+                    FileLog.e(e);
                 }
+            });
+        }
+    }
+
+    private void check(long dialogId, String chat, boolean stranger, int messageId, int date, String text) {
+        if (stranger && SecGramConfig.get(SecGramConfig.SCAM_DETECTOR)) {
+            final Finding.Report report = ScamDetector.analyze(text, true);
+            if (report.atLeast(Finding.Severity.WARNING)) {
+                toast("⚠️ Возможное мошенничество от " + chat + "\n" + report.findings.get(0).text);
             }
-            SecGramTools.collectIocs(dialogId, chat, object);
-            if (SecGramConfig.get(SecGramConfig.WATCHLIST)) {
-                final String term = match(text);
-                if (term != null) {
-                    recordHit(term, chat, text);
-                    toast("🔔 Наблюдение: «" + term + "»\n" + chat + ": " + (text.length() > 80 ? text.substring(0, 80) : text));
-                }
+        }
+        SecGramTools.collectIocs(dialogId, chat, messageId, date, text);
+        if (SecGramConfig.get(SecGramConfig.WATCHLIST)) {
+            final String term = match(text);
+            if (term != null) {
+                recordHit(term, chat, text);
+                toast("🔔 Наблюдение: «" + term + "»\n" + chat + ": " + (text.length() > 80 ? text.substring(0, 80) : text));
             }
         }
     }
